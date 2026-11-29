@@ -335,6 +335,8 @@ def team_source_codes(name):
     plain = odstran_diakritiku(normalize_team_name(name)).lower()
     if "motor" in plain or "budejovic" in plain:
         return {"MOT", "CEB"}
+    if "mountfield" in plain or "hradec" in plain:
+        return {"MHK", "HKM"}
     code = team_code(name)
     return {code} if code else set()
 

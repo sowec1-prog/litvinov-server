@@ -229,6 +229,10 @@ class ServerCacheTests(unittest.TestCase):
     def test_uses_known_short_code_for_kladno_without_source_code(self):
         self.assertEqual(server.team_code("Rytíři Kladno"), "KLA")
 
+    def test_mountfield_hokejcz_alias_resolves_home_goal_as_home(self):
+        comment = {"details": {"detail": {"opponent": {"@attributes": {"code": "HKM"}}}}}
+        self.assertEqual(server.comment_team(comment, "Mountfield HK"), "home")
+
     def test_commercial_break_is_fixed_thirty_seconds_from_marker(self):
         marker = {"@attributes": {"written": "2026-10-04 18:00:00"}, "time": "15:27", "message": "Hra je přerušena a následuje komerční přestávka."}
         resumed = {"@attributes": {"written": "2026-10-04 18:00:10"}, "time": "15:51", "message": "Další herní akce."}
