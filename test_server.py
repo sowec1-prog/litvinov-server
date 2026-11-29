@@ -344,6 +344,29 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(payload["status_text"], "2. tretina 11:45")
         self.assertEqual(payload["goal_side"], "home")
 
+    def test_litvinov_penalty_payload_includes_player_duration_and_live_clock(self):
+        penalty_comment = {
+            "@attributes": {"id": "penalty-1", "label": "penalty"},
+            "time": "00:30",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "LIT"}},
+                "player1": {
+                    "@attributes": {"name": "Petr Koblasa"},
+                    "penalties": {"penalty": {"@attributes": {"length": "2"}}},
+                },
+            }},
+            "message": "Petr Koblasa trest Litvínov",
+        }
+        match = {
+            "home": "Mountfield HK", "away": "HC VERVA Litvínov",
+            "score_home": 0, "score_away": 0, "match_id": "2928420",
+        }
+        upstream = server.extract_live_state({"comments": {"comment": [penalty_comment]}}, match)
+        payload = server.build_tft_hockey_payload(upstream)
+        self.assertEqual(payload["status_text"], "00:30")
+        self.assertEqual(payload["penalty_state"], "LITVÍNOV OSLABENÍ 4:5")
+        self.assertEqual(payload["penalty_player"], "Petr Koblasa – 2 min.")
+
     def test_chance_sparta_table_position_reads_official_row_only(self):
         html = '''<table><tr class="position1"><td class="position">1</td><td>Other</td></tr>
         <tr class="position2"><td class="position">2</td><td><a href="/klub/2-ac-sparta-praha">AC Sparta Praha</a></td></tr></table>'''

@@ -816,7 +816,7 @@ def extract_live_state(online_json, match, match_html=None):
                 if isinstance(penalty, list):
                     penalty = penalty[0]
                 minutes = int(penalty.get("@attributes", {}).get("length", "2") or 2)
-                active.append({"team": penalty_team, "player": player, "until": game_seconds(item.get("time")) + minutes * 60, "length": minutes})
+                active.append({"team": penalty_team, "player": player, "until": game_seconds(item.get("time")) + minutes * 60, "length": minutes, "duration": minutes})
         elif " v plnem poctu" in normalized:
             # „Pardubice jsou v plném počtu“ / „Litvínov je v plném počtu“
             # je explicitní konec oslabení: pro OLED zrušíme indikátor trestu daného týmu.
@@ -885,6 +885,16 @@ def extract_live_state(online_json, match, match_html=None):
         penalty_text = f"{penalty_prefix} {penalty_code}:{player_name}"
         if len(active) > 1:
             penalty_text += f" +{len(active) - 1}"
+    penalty_state = ""
+    penalty_player = ""
+    if lit_penalties > opponent_penalties:
+        penalty_state = f"LITVÍNOV OSLABENÍ {max(3, 5-lit_penalties)}:5"
+        lit_penalty = next((item for item in active if item["team"] == lit_side), None)
+        if lit_penalty:
+            name = str(lit_penalty.get("player") or "").strip()
+            duration = int(lit_penalty.get("duration", lit_penalty.get("length", 2)) or 2)
+            if name:
+                penalty_player = f"{name} – {duration} min."
     empty_net = empty_net_status(comments, match["home"], match["away"])
 
     audio_cue = ""
@@ -922,6 +932,8 @@ def extract_live_state(online_json, match, match_html=None):
         "penalties": [{"team": p["team"], "player": p["player"]} for p in active],
         "penalty_indicator": penalty_indicator,
         "penalty_text": penalty_text,
+        "penalty_state": penalty_state,
+        "penalty_player": penalty_player,
         "source": "hokej.cz textový přenos",
     }
 
@@ -1069,6 +1081,8 @@ def build_tft_hockey_payload(upstream):
         "live_event_code": str(upstream.get("last_goal_code") or ""),
         "penalty_indicator": str(upstream.get("penalty_indicator") or ""),
         "penalty_text": str(upstream.get("penalty_text") or ""),
+        "penalty_state": str(upstream.get("penalty_state") or ""),
+        "penalty_player": str(upstream.get("penalty_player") or ""),
         "event_id": str(upstream.get("event_id") or ""),
         "audio_cue": cue, "goal_side": goal_side, "timezone": "Europe/Prague",
         "source": "litvinov-server",
