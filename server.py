@@ -541,6 +541,26 @@ def display_period_clock(value):
     return f"{seconds // 60:02d}:{seconds % 60:02d}" if seconds or str(value) == "00:00" else str(value)
 
 
+def display_period_label(value):
+    """Určí třetinu z kumulativního herního času nebo značky přestávky."""
+    if isinstance(value, dict):
+        period = str(value.get("@attributes", {}).get("period", "")).upper()
+        if period.startswith(("1", "2", "3")):
+            return f"{period[0]}. TŘETINA"
+        if period == "ERT":
+            return "PRODLOUŽENÍ"
+    seconds = game_seconds(value)
+    if seconds >= 60 * 60:
+        return "PRODLOUŽENÍ"
+    if seconds >= 40 * 60:
+        return "3. TŘETINA"
+    if seconds >= 20 * 60:
+        return "2. TŘETINA"
+    if seconds or str(value) == "00:00":
+        return "1. TŘETINA"
+    return ""
+
+
 def comment_team(comment, home_name):
     """Resolve the event team from hokej.cz detail code, not commentary prose."""
     details = comment.get("details", {})
@@ -552,6 +572,11 @@ def comment_team(comment, home_name):
     if source_code:
         return "home" if source_code in team_source_codes(home_name) else "away"
     text = odstran_diakritiku(message_text(comment)).lower()
+    if "v plnem poctu" in text:
+        if "domaci" in text or "domacich" in text:
+            return "home"
+        if "hoste" in text or "hostu" in text:
+            return "away"
     if "litvinov" in text or "verva" in text:
         return "home" if "litv" in odstran_diakritiku(home_name).lower() or "verva" in odstran_diakritiku(home_name).lower() else "away"
     return "away"
@@ -768,6 +793,7 @@ def extract_live_state(online_json, match, match_html=None):
         display_clock = "PRESTAVKA"
     else:
         display_clock = display_period_clock(current.get("time", ""))
+    period_text = display_period_label(current.get("time", ""))
     # Hokej.cz po oznámení času další třetiny přidává ještě shrnutí periody.
     # Dokud nejnovější položka nese 1INT/2INT, hledáme oznámení v tomtéž bloku.
     intermission, intermission_until_epoch, intermission_note = False, 0, ""
@@ -811,7 +837,10 @@ def extract_live_state(online_json, match, match_html=None):
                     continue
                 penalty_code = detail.get("opponent", {}).get("@attributes", {}).get("code", "")
                 penalty_team = "home" if penalty_code in home_source_codes else "away" if penalty_code in away_source_codes else team
-                player = detail.get("player1", {}).get("@attributes", {}).get("name", "hráč")
+                player_attrs = detail.get("player1", {}).get("@attributes", {})
+                first_name = str(player_attrs.get("firstname") or "").strip()
+                surname = str(player_attrs.get("surname") or "").strip()
+                player = " ".join(part for part in (first_name, surname) if part) or str(player_attrs.get("name") or "hráč")
                 penalty = detail.get("player1", {}).get("penalties", {}).get("penalty", {})
                 if isinstance(penalty, list):
                     penalty = penalty[0]
@@ -887,12 +916,18 @@ def extract_live_state(online_json, match, match_html=None):
             penalty_text += f" +{len(active) - 1}"
     penalty_state = ""
     penalty_player = ""
+    penalized_team = ""
     if lit_penalties > opponent_penalties:
         penalty_state = f"LITVÍNOV OSLABENÍ {max(3, 5-lit_penalties)}:5"
-        lit_penalty = next((item for item in active if item["team"] == lit_side), None)
-        if lit_penalty:
-            name = str(lit_penalty.get("player") or "").strip()
-            duration = int(lit_penalty.get("duration", lit_penalty.get("length", 2)) or 2)
+        penalized_team = lit_side
+    elif opponent_penalties > lit_penalties:
+        penalty_state = f"LITVÍNOV PŘESILOVKA 5:{max(3, 5-opponent_penalties)}"
+        penalized_team = "away" if lit_side == "home" else "home"
+    if penalized_team:
+        penalty = next((item for item in active if item["team"] == penalized_team), None)
+        if penalty:
+            name = str(penalty.get("player") or "").strip()
+            duration = int(penalty.get("duration", penalty.get("length", 2)) or 2)
             if name:
                 penalty_player = f"{name} – {duration} min."
     empty_net = empty_net_status(comments, match["home"], match["away"])
@@ -911,6 +946,7 @@ def extract_live_state(online_json, match, match_html=None):
         "away_display": display_team_name(match["away"], away_code),
         "audio_cue": audio_cue,
         "game_clock": display_clock,
+        "period_text": period_text,
         "intermission": intermission,
         "commercial_break": commercial_break,
         "overtime": overtime,
@@ -1072,6 +1108,7 @@ def build_tft_hockey_payload(upstream):
         "score_home": int(upstream.get("score_home", 0) or 0),
         "score_away": int(upstream.get("score_away", 0) or 0),
         "status_text": scheduled_tft_status(upstream),
+        "period_text": str(upstream.get("period_text") or ""),
         "match_start_epoch": int(upstream.get("match_start_epoch", 0) or 0),
         "server_epoch": int(upstream.get("server_epoch", time.time()) or time.time()),
         "table_position": int(upstream.get("table_position", 0) or 0),

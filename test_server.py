@@ -271,6 +271,23 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(server.display_period_clock("39:59"), "19:59")
         self.assertEqual(server.display_period_clock("40:01"), "00:01")
 
+    def test_period_label_uses_cumulative_clock_and_intermission_marker(self):
+        self.assertEqual(server.display_period_label("19:59"), "1. TŘETINA")
+        self.assertEqual(server.display_period_label("20:01"), "2. TŘETINA")
+        self.assertEqual(server.display_period_label("40:01"), "3. TŘETINA")
+        self.assertEqual(server.display_period_label("59:59"), "3. TŘETINA")
+        self.assertEqual(server.display_period_label("60:01"), "PRODLOUŽENÍ")
+        self.assertEqual(server.display_period_label({"@attributes": {"period": "2INT"}}), "2. TŘETINA")
+        self.assertEqual(server.display_period_label({"@attributes": {"period": "ERT"}}), "PRODLOUŽENÍ")
+
+    def test_extract_live_state_includes_period_label_above_local_clock(self):
+        event = {"@attributes": {"id": "event-period-3", "label": "normal"},
+                 "time": "42:29", "message": "Hra pokračuje.", "details": {}}
+        match = {"home": "Mountfield HK", "away": "HC VERVA Litvínov", "score_home": 0, "score_away": 0}
+        payload = server.extract_live_state({"comments": {"comment": [event]}}, match)
+        self.assertEqual(payload["game_clock"], "02:29")
+        self.assertEqual(payload["period_text"], "3. TŘETINA")
+
     def test_intermission_ends_at_announced_time_without_new_commentary(self):
         self.assertTrue(server.intermission_still_active(1_000, 999))
         self.assertFalse(server.intermission_still_active(1_000, 1_000))
@@ -318,8 +335,10 @@ class ServerCacheTests(unittest.TestCase):
         payload = server.build_tft_hockey_payload({
             "state": "live", "game_clock": "PRESTAVKA", "intermission": True,
             "intermission_note": "PRESTAVKA DO 18:23", "last_goal_scorer": "LIT pres. 5:4",
+            "period_text": "1. TŘETINA",
         })
         self.assertEqual(payload["live_event"], "PRESTAVKA DO 18:23")
+        self.assertEqual(payload["period_text"], "1. TŘETINA")
 
     def test_tft_hockey_cache_refreshes_live_state_every_five_seconds(self):
         self.assertEqual(server.tft_hockey_cache_seconds({"state": "live"}), 5)
@@ -366,6 +385,65 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(payload["status_text"], "00:30")
         self.assertEqual(payload["penalty_state"], "LITVÍNOV OSLABENÍ 4:5")
         self.assertEqual(payload["penalty_player"], "Petr Koblasa – 2 min.")
+
+    def test_litvinov_power_play_shows_opponent_penalty_as_two_rows(self):
+        penalty_comment = {
+            "@attributes": {"id": "penalty-hkm", "label": "penalty"},
+            "time": "00:30",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "HKM"}},
+                "player1": {
+                    "@attributes": {"firstname": "Martin", "surname": "Pláňek", "name": "Pláňek"},
+                    "penalties": {"penalty": {"@attributes": {"length": "2"}}},
+                },
+            }},
+            "message": "Vyloučení v týmu Mountfield HK: Martin Pláňek – 2 min.",
+        }
+        match = {
+            "home": "Mountfield HK", "away": "HC VERVA Litvínov",
+            "score_home": 0, "score_away": 0, "match_id": "2928420",
+        }
+        upstream = server.extract_live_state({"comments": {"comment": [penalty_comment]}}, match)
+        payload = server.build_tft_hockey_payload(upstream)
+        self.assertEqual(payload["penalty_state"], "LITVÍNOV PŘESILOVKA 5:4")
+        self.assertEqual(payload["penalty_player"], "Martin Pláňek – 2 min.")
+
+    def test_penalty_state_persists_until_correct_team_returns_full(self):
+        def penalty_event(event_id, clock, team_code, first_name, surname):
+            return {
+                "@attributes": {"id": event_id, "label": "penalty"},
+                "time": clock,
+                "details": {"detail": {
+                    "opponent": {"@attributes": {"code": team_code}},
+                    "player1": {
+                        "@attributes": {"firstname": first_name, "surname": surname, "name": surname},
+                        "penalties": {"penalty": {"@attributes": {"length": "2"}}},
+                    },
+                }},
+                "message": f"Vyloučení: {first_name} {surname} – 2 min.",
+            }
+
+        home_penalty = penalty_event("home-penalty", "51:16", "HKM", "Radek", "Pilař")
+        lit_penalty = penalty_event("lit-penalty", "52:41", "LIT", "Pavel", "Čajan")
+        comments_before_return = [
+            {"@attributes": {"id": "54:24", "label": "normal"}, "time": "54:24", "message": "Kapitán hostů ujížděl."},
+            {"@attributes": {"id": "53:16", "label": "normal"}, "time": "53:16", "message": "Domácí v plném počtu."},
+            lit_penalty,
+            home_penalty,
+        ]
+        match = {"home": "Mountfield HK", "away": "HC VERVA Litvínov", "score_home": 2, "score_away": 0}
+        during = server.extract_live_state({"comments": {"comment": comments_before_return}}, match)
+        self.assertEqual(during["penalty_state"], "LITVÍNOV OSLABENÍ 4:5")
+        self.assertEqual(during["penalty_player"], "Pavel Čajan – 2 min.")
+
+        comments_after_return = [
+            {"@attributes": {"id": "54:50", "label": "normal"}, "time": "54:50", "message": "Následuje komerční přestávka."},
+            {"@attributes": {"id": "54:41", "label": "normal"}, "time": "54:41", "message": "Hosté v plném počtu."},
+            *comments_before_return,
+        ]
+        after = server.extract_live_state({"comments": {"comment": comments_after_return}}, match)
+        self.assertEqual(after["penalty_state"], "")
+        self.assertEqual(after["penalty_player"], "")
 
     def test_chance_sparta_table_position_reads_official_row_only(self):
         html = '''<table><tr class="position1"><td class="position">1</td><td>Other</td></tr>
