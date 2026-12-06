@@ -90,6 +90,10 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Litvinov scoreboard; contact: github.com/
 
 RETRY_COUNT = 3
 REQUEST_TIMEOUT = (5, 15)
+# The TFT cache refresh runs again after five seconds, so retrying each
+# upstream request several times can hold its single refresh worker for minutes.
+# Give each TFT live-source request one short attempt; the next poll retries.
+TFT_HOCKEY_REQUEST_TIMEOUT = (3, 5)
 # Tajný klíč je pouze v Render Environment; do GitHubu ani do OLEDu nepatří.
 MANUAL_CUE_ARM_SECONDS = 65
 MANUAL_CUE_TOTAL_SECONDS = 180
@@ -199,6 +203,18 @@ def request_text(url):
     raise last_error
 
 
+def request_text_fast(url):
+    """One short request for the TFT live cache; the next poll is its retry."""
+    response = None
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=TFT_HOCKEY_REQUEST_TIMEOUT)
+        response.raise_for_status()
+        return response.text
+    finally:
+        if response is not None:
+            response.close()
+
+
 def get_litvinov_table_position(html_text):
     """Vrátí pořadí HC VERVA Litvínov z aktuální extraligové tabulky."""
     soup = BeautifulSoup(html_text, "html.parser")
@@ -215,13 +231,14 @@ def get_litvinov_table_position(html_text):
     raise ValueError("Pozice HC VERVA Litvínov v extraligové tabulce nebyla nalezena")
 
 
-def add_table_position(payload):
+def add_table_position(payload, fetch_text=None):
     """Doplní samostatné malé pole pro horní lištu; výpadek tabulky neshodí skóre."""
+    fetch_text = fetch_text or request_text
     try:
-        payload["table_position"] = get_litvinov_table_position(request_text(STANDINGS_URL))
+        payload["table_position"] = get_litvinov_table_position(fetch_text(STANDINGS_URL))
     except (requests.RequestException, ValueError) as error:
         app.logger.warning("standings request failed: %s", error)
-        payload["table_position"] = None
+        payload["table_position"] = payload.get("table_position")
     return payload
 
 
@@ -985,9 +1002,10 @@ def stahni_a_zpracuj():
     return zpracuj_html(request_text(HOKEJ_URL))
 
 
-def fallback_from_club_schedule():
+def fallback_from_club_schedule(fetch_text=None):
     """Klubový rozpis + ověřený textový přenos, když Render nedostane Hokej.cz program."""
-    fallback = parse_verva_next_match(request_text(VERVA_MATCHES_URL))
+    fetch_text = fetch_text or request_text
+    fallback = parse_verva_next_match(fetch_text(VERVA_MATCHES_URL))
     fallback["source"] = "oficialni program hcverva.cz (hokej.cz program docasne nedostupny)"
     transfer_id = known_text_transfer_id(fallback)
     if not transfer_id:
@@ -999,7 +1017,7 @@ def fallback_from_club_schedule():
     # který načítá stránka /on-line.
     if int(time.time()) < fallback["match_start_epoch"]:
         return fallback
-    online = json.loads(request_text(ONLINE_URL.format(match_id=transfer_id)))
+    online = json.loads(fetch_text(ONLINE_URL.format(match_id=transfer_id)))
     # Před úvodním buly obsahuje tentýž JSON pouze preview text; OLED musí
     # zůstat u ověřeného naplánovaného stavu až do hlášky „Utkání právě začalo.“
     if not text_transfer_started(online):
@@ -1009,18 +1027,19 @@ def fallback_from_club_schedule():
     return extract_live_state(online, fallback)
 
 
-def stahni_live_stav():
+def stahni_live_stav(fetch_text=None):
     # Hokej.cz blokuje některé cloudové IP adresy (403), zatímco oficiální
     # rozpis klubu je dostupný. Mimo právě rozehraný zápas proto zachováme
     # užitečný a ověřený termín místo prázdného retry stavu.
+    fetch_text = fetch_text or request_text
     try:
-        schedule_html = request_text(HOKEJ_URL)
+        schedule_html = fetch_text(HOKEJ_URL)
         match = parse_match_row(schedule_html)
     except (requests.RequestException, ValueError):
-        return fallback_from_club_schedule()
+        return fallback_from_club_schedule(fetch_text=fetch_text)
     if not match["match_id"]:
         raise ValueError("Chybí ID zápasu pro textový přenos")
-    online = json.loads(request_text(ONLINE_URL.format(**match)))
+    online = json.loads(fetch_text(ONLINE_URL.format(**match)))
     # Hokej.cz vkládá preview do stejného JSONu jako živý přenos. Dokud nepřijde
     # přesná startovní hláška, nesmí se žádný jeho text vykreslit jako live stav.
     if not text_transfer_started(online):
@@ -1039,13 +1058,19 @@ def stahni_live_stav():
             # Hokej.cz po posledním výsledku někdy další kolo do svého seznamu
             # nedoplní. Oficiální rozpis klubu obsahuje celý ročník.
             try:
-                return parse_verva_next_match(request_text(VERVA_MATCHES_URL))
+                return parse_verva_next_match(fetch_text(VERVA_MATCHES_URL))
             except ValueError:
                 payload = finished_payload(match, online, finished_at or now_epoch)
                 payload["source"] = "poslední ověřený výsledek; další termín zatím není zveřejněn"
                 payload["schedule_pending"] = True
                 return payload
-    detail_html = request_text(f"https://www.hokej.cz/zapas/{match['match_id']}")
+    try:
+        detail_html = fetch_text(f"https://www.hokej.cz/zapas/{match['match_id']}")
+    except requests.RequestException as error:
+        # The S3 live feed already contains the score and clock. A slow detail
+        # page must not prevent that fresh core state from reaching the TFT.
+        app.logger.warning("optional hockey detail request failed: %s", error)
+        detail_html = ""
     return extract_live_state(online, match, detail_html)
 
 
@@ -1129,7 +1154,11 @@ def build_tft_hockey_payload(upstream):
 def _refresh_tft_hockey_payload():
     global _last_tft_hockey_payload, _last_tft_hockey_refresh, _tft_hockey_refresh_inflight, _last_good_status
     try:
-        _last_good_status = add_table_position(stahni_live_stav())
+        previous_table_position = (_last_good_status or {}).get("table_position")
+        upstream = dict(stahni_live_stav(fetch_text=request_text_fast))
+        if previous_table_position is not None:
+            upstream["table_position"] = previous_table_position
+        _last_good_status = add_table_position(upstream, fetch_text=request_text_fast)
         payload = build_tft_hockey_payload(_last_good_status)
         payload["cached"] = False
         with _tft_hockey_cache_lock:

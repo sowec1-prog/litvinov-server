@@ -340,6 +340,70 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(payload["live_event"], "PRESTAVKA DO 18:23")
         self.assertEqual(payload["period_text"], "1. TŘETINA")
 
+    def test_tft_hockey_live_request_uses_one_bounded_attempt(self):
+        with patch("server.requests.get", side_effect=requests.exceptions.ReadTimeout("timeout")) as fetch:
+            with self.assertRaises(requests.exceptions.ReadTimeout):
+                server.request_text_fast("https://example.test/live.json")
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["timeout"], server.TFT_HOCKEY_REQUEST_TIMEOUT)
+
+    def test_tft_hockey_refresh_publishes_live_state_when_standings_times_out(self):
+        upstream = {
+            "state": "live", "home_code": "LIT", "away_code": "PLZ",
+            "home_display": "HC VERVA Litvínov", "away_display": "HC Škoda Plzeň",
+            "score_home": 1, "score_away": 2, "game_clock": "58:11",
+            "server_epoch": 1_796_583_397,
+        }
+        previous_names = (
+            "_last_good_status", "_last_tft_hockey_payload",
+            "_last_tft_hockey_refresh", "_tft_hockey_refresh_inflight",
+        )
+        for name in previous_names:
+            self.addCleanup(setattr, server, name, getattr(server, name))
+        with patch("server.stahni_live_stav", return_value=upstream) as fetch_live:
+            with patch("server.requests.get", side_effect=requests.exceptions.ReadTimeout("standings timeout")) as fetch:
+                server._refresh_tft_hockey_payload()
+        fetch_live.assert_called_once_with(fetch_text=server.request_text_fast)
+        fetch.assert_called_once()
+        self.assertEqual(fetch.call_args.kwargs["timeout"], server.TFT_HOCKEY_REQUEST_TIMEOUT)
+        self.assertEqual(server._last_tft_hockey_payload["score_home"], 1)
+
+    def test_tft_hockey_refresh_preserves_cached_table_position_on_timeout(self):
+        upstream = {
+            "state": "live", "home_code": "LIT", "away_code": "PLZ",
+            "home_display": "HC VERVA Litvínov", "away_display": "HC Škoda Plzeň",
+            "score_home": 1, "score_away": 2, "game_clock": "58:11",
+            "server_epoch": 1_796_583_397,
+        }
+        previous_names = (
+            "_last_good_status", "_last_tft_hockey_payload",
+            "_last_tft_hockey_refresh", "_tft_hockey_refresh_inflight",
+        )
+        for name in previous_names:
+            self.addCleanup(setattr, server, name, getattr(server, name))
+        server._last_good_status = {"table_position": 4}
+        with patch("server.stahni_live_stav", return_value=upstream):
+            with patch("server.requests.get", side_effect=requests.exceptions.ReadTimeout("standings timeout")):
+                server._refresh_tft_hockey_payload()
+        self.assertEqual(server._last_good_status["table_position"], 4)
+        self.assertEqual(server._last_tft_hockey_payload["table_position"], 4)
+
+    def test_tft_hockey_keeps_live_state_when_optional_detail_fetch_times_out(self):
+        match = {
+            "state": "live", "match_id": "2928433", "home": "HC VERVA Litvínov",
+            "away": "HC Škoda Plzeň", "score_home": 1, "score_away": 2,
+        }
+        online = {"comments": {"comment": [{"time": "58:11", "message": "Hra pokračuje."}]}}
+        expected = {"state": "live", "score_home": 1, "score_away": 2}
+        with patch("server.request_text_fast", side_effect=["schedule", "feed", requests.exceptions.ReadTimeout("detail timeout")]):
+            with patch("server.parse_match_row", return_value=match):
+                with patch("server.json.loads", return_value=online):
+                    with patch("server.match_finished", return_value=False):
+                        with patch("server.extract_live_state", return_value=expected) as extract:
+                            result = server.stahni_live_stav(fetch_text=server.request_text_fast)
+        self.assertEqual(result, expected)
+        extract.assert_called_once_with(online, match, "")
+
     def test_tft_hockey_cache_refreshes_live_state_every_five_seconds(self):
         self.assertEqual(server.tft_hockey_cache_seconds({"state": "live"}), 5)
         self.assertEqual(server.tft_hockey_cache_seconds({"state": "scheduled"}), 30)
