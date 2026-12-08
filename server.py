@@ -1,12 +1,15 @@
 from flask import Flask, jsonify, request
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
 import secrets
 import threading
 import time
+import calendar
+from datetime import timezone
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,6 +20,133 @@ from bs4 import BeautifulSoup
 
 app = Flask(__name__)
 TFT_FIRMWARE_MANIFEST_PATH = Path(__file__).with_name("tft_firmware_manifest.json")
+
+SKY_CACHE_TTL = 24 * 60 * 60
+SKY_CACHE_MAX = 1024
+_sky_cache = {}
+_sky_cache_lock = threading.Lock()
+
+
+def _posix_abbreviation(name):
+    if name and len(name) >= 3 and name.isalpha():
+        return name
+    return f"<{name or 'UTC'}>"
+
+
+def _posix_offset(offset):
+    seconds = int(offset.total_seconds())
+    sign = "-" if seconds > 0 else ""  # POSIX signs are opposite UTC offsets.
+    hours, remainder = divmod(abs(seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if seconds:
+        return f"{sign}{hours}:{minutes:02d}:{seconds:02d}"
+    if minutes:
+        return f"{sign}{hours}:{minutes:02d}"
+    return f"{sign}{hours}"
+
+
+def _posix_rule(transition_utc, old_offset):
+    wall = datetime.fromtimestamp(transition_utc, timezone.utc).replace(tzinfo=None) + old_offset
+    week = (wall.day - 1) // 7 + 1
+    if wall.day + 7 > calendar.monthrange(wall.year, wall.month)[1]:
+        week = 5
+    weekday = (wall.weekday() + 1) % 7  # POSIX: Sunday=0.
+    suffix = f"/{wall.hour}"
+    if wall.minute or wall.second:
+        suffix += f":{wall.minute:02d}"
+    if wall.second:
+        suffix += f":{wall.second:02d}"
+    return f"M{wall.month}.{week}.{weekday}{suffix}"
+
+
+def _posix_timezone(zone_name):
+    """Convert IANA zone to a POSIX rule for the current year's transitions."""
+    zone = ZoneInfo(zone_name)
+    year = datetime.now(timezone.utc).year
+    start = datetime(year, 1, 1, tzinfo=timezone.utc)
+    end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+    previous = start
+    previous_local = previous.astimezone(zone)
+    previous_offset = previous_local.utcoffset()
+    transitions = []
+    while previous < end:
+        current = min(previous + timedelta(days=1), end)
+        current_offset = current.astimezone(zone).utcoffset()
+        if current_offset != previous_offset:
+            low, high = int(previous.timestamp()), int(current.timestamp())
+            while high - low > 1:
+                middle = (low + high) // 2
+                middle_offset = datetime.fromtimestamp(middle, timezone.utc).astimezone(zone).utcoffset()
+                if middle_offset == previous_offset:
+                    low = middle
+                else:
+                    high = middle
+            before = datetime.fromtimestamp(high - 1, timezone.utc).astimezone(zone)
+            after = datetime.fromtimestamp(high, timezone.utc).astimezone(zone)
+            transitions.append((high, before, after, before.utcoffset(), after.utcoffset()))
+        previous = current
+        previous_offset = current_offset
+
+    zero = timedelta(0)
+    starts = [item for item in transitions if (item[1].dst() or zero) == zero and (item[2].dst() or zero) > zero]
+    ends = [item for item in transitions if (item[1].dst() or zero) > zero and (item[2].dst() or zero) == zero]
+    if len(starts) == 1 and len(ends) == 1:
+        dst_start, dst_end = starts[0], ends[0]
+        standard_offset, daylight_offset = dst_start[3], dst_start[4]
+        standard_name, daylight_name = dst_start[1].tzname(), dst_start[2].tzname()
+        if dst_end[3] == daylight_offset and dst_end[4] == standard_offset:
+            daylight_suffix = "" if daylight_offset == standard_offset + timedelta(hours=1) else _posix_offset(daylight_offset)
+            return (
+                _posix_abbreviation(standard_name) + _posix_offset(standard_offset)
+                + _posix_abbreviation(daylight_name) + daylight_suffix
+                + "," + _posix_rule(dst_start[0], standard_offset)
+                + "," + _posix_rule(dst_end[0], daylight_offset)
+            )
+
+    # Fixed-offset fallback for zones with no simple annual DST pair.
+    now_local = datetime.now(timezone.utc).astimezone(zone)
+    return _posix_abbreviation(now_local.tzname()) + _posix_offset(now_local.utcoffset())
+
+
+@app.route("/api/v1/tft/sky")
+def get_tft_sky():
+    if request.args.get("channel", "").strip().lower() != "sparta":
+        return jsonify({"error": "unknown_sky_channel"}), 404
+    try:
+        raw_ip = request.headers.get("CF-Connecting-IP", "").strip()
+        client_ip = ipaddress.ip_address(raw_ip)
+        if not client_ip.is_global:
+            raise ValueError("non-public address")
+        key = str(client_ip)
+        now = time.monotonic()
+        with _sky_cache_lock:
+            expired_keys = [
+                cache_key for cache_key, (created_at, _) in _sky_cache.items()
+                if now - created_at >= SKY_CACHE_TTL
+            ]
+            for cache_key in expired_keys:
+                _sky_cache.pop(cache_key, None)
+            cached = _sky_cache.get(key)
+            if cached and now - cached[0] < SKY_CACHE_TTL:
+                return jsonify(cached[1])
+        response = requests.get(f"https://ipwho.is/{key}", timeout=(3, 5))
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict) or data.get("success") is not True:
+            raise ValueError("geolocation unavailable")
+        latitude, longitude = float(data["latitude"]), float(data["longitude"])
+        zone_name = data["timezone"]["id"]
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            raise ValueError("invalid coordinates")
+        ZoneInfo(zone_name)
+        payload = {"available": True, "latitude": latitude, "longitude": longitude, "timezone": zone_name, "timezone_posix": _posix_timezone(zone_name)}
+        with _sky_cache_lock:
+            if len(_sky_cache) >= SKY_CACHE_MAX:
+                _sky_cache.pop(next(iter(_sky_cache)))
+            _sky_cache[key] = (now, payload)
+        return jsonify(payload)
+    except (ValueError, KeyError, TypeError, requests.RequestException, OSError):
+        return jsonify({"available": False}), 503
 
 
 # Hokej.cz rozlišuje velké `L` v parametru matchList. Bez explicitní sezóny
