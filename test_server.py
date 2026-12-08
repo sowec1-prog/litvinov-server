@@ -11,63 +11,32 @@ class ServerCacheTests(unittest.TestCase):
         server._last_good_payload = None
         server._last_good_status = None
         server._manual_cue = None
-        server._sky_cache.clear()
 
-    def test_sky_endpoint_returns_geolocated_sparta_payload_and_caches_ip(self):
+    def test_sky_endpoint_returns_fixed_zatec_location_without_ip_or_provider(self):
         client = server.app.test_client()
-        with patch("server.requests.get", return_value=type("R", (), {"raise_for_status": lambda self: None, "json": lambda self: {"success": True, "latitude": 50.0755, "longitude": 14.4378, "timezone": {"id": "Europe/Prague", "offset": 3600}}})()) as fetch:
-            response = client.get("/api/v1/tft/sky?channel=sparta", headers={"CF-Connecting-IP": "8.8.8.8", "X-Forwarded-For": "1.1.1.1"})
-            again = client.get("/api/v1/tft/sky?channel=sparta", headers={"CF-Connecting-IP": "8.8.8.8"})
+        with patch("server.requests.get") as fetch:
+            response = client.get("/api/v1/tft/sky?channel=sparta")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(set(response.get_json()), {"available", "latitude", "longitude", "timezone", "timezone_posix"})
-        self.assertEqual(response.get_json()["timezone"], "Europe/Prague")
-        self.assertEqual(response.get_json()["timezone_posix"], "CET-1CEST,M3.5.0/2,M10.5.0/3")
-        self.assertEqual(again.status_code, 200)
-        fetch.assert_called_once_with("https://ipwho.is/8.8.8.8", timeout=(3, 5))
-
-    def test_sky_endpoint_purges_expired_ip_cache_entries(self):
-        client = server.app.test_client()
-        server._sky_cache["1.1.1.1"] = (100.0 - server.SKY_CACHE_TTL - 1, {"available": True})
-        result = type("R", (), {
-            "raise_for_status": lambda self: None,
-            "json": lambda self: {"success": True, "latitude": 50.0755,
-                "longitude": 14.4378, "timezone": {"id": "Europe/Prague"}},
-        })()
-        with patch("server.time.monotonic", return_value=100.0), \
-             patch("server.requests.get", return_value=result):
-            response = client.get("/api/v1/tft/sky?channel=sparta",
-                                  headers={"CF-Connecting-IP": "8.8.8.8"})
-        self.assertEqual(response.status_code, 200)
-        self.assertNotIn("1.1.1.1", server._sky_cache)
-
-    def test_sky_endpoint_rejects_non_object_provider_response(self):
-        client = server.app.test_client()
-        result = type("R", (), {
-            "raise_for_status": lambda self: None,
-            "json": lambda self: [],
-        })()
-        with patch("server.requests.get", return_value=result):
-            response = client.get("/api/v1/tft/sky?channel=sparta",
-                                  headers={"CF-Connecting-IP": "8.8.8.8"})
-        self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.get_json(), {"available": False})
+        self.assertEqual(response.get_json(), {
+            "available": True,
+            "latitude": 50.3274423,
+            "longitude": 13.545952,
+            "timezone": "Europe/Prague",
+            "timezone_posix": "CET-1CEST,M3.5.0/2,M10.5.0/3",
+        })
+        fetch.assert_not_called()
 
     def test_sky_timezone_rule_supports_other_dst_and_fixed_zones(self):
+        self.assertEqual(server._posix_timezone("Europe/Prague"), "CET-1CEST,M3.5.0/2,M10.5.0/3")
         self.assertEqual(server._posix_timezone("America/New_York"), "EST5EDT,M3.2.0/2,M11.1.0/2")
         self.assertEqual(server._posix_timezone("Asia/Kolkata"), "IST-5:30")
 
-    def test_sky_endpoint_rejects_nonpublic_or_missing_client_ip(self):
+    def test_sky_endpoint_rejects_other_channels_without_provider(self):
         client = server.app.test_client()
-        for headers in ({}, {"CF-Connecting-IP": "127.0.0.1"}, {"CF-Connecting-IP": "not-an-ip", "X-Forwarded-For": "8.8.8.8"}):
-            response = client.get("/api/v1/tft/sky?channel=sparta", headers=headers)
-            self.assertEqual(response.status_code, 503)
-
-    def test_sky_endpoint_skips_other_channels_and_handles_provider_failure(self):
-        client = server.app.test_client()
-        with patch("server.requests.get", side_effect=requests.RequestException("offline")) as fetch:
-            self.assertEqual(client.get("/api/v1/tft/sky?channel=other", headers={"CF-Connecting-IP": "8.8.8.8"}).status_code, 404)
-            self.assertEqual(client.get("/api/v1/tft/sky?channel=sparta", headers={"CF-Connecting-IP": "8.8.8.8"}).status_code, 503)
-        fetch.assert_called_once()
+        with patch("server.requests.get") as fetch:
+            response = client.get("/api/v1/tft/sky?channel=other")
+        self.assertEqual(response.status_code, 404)
+        fetch.assert_not_called()
 
     def test_manual_goal_requires_secret_and_emits_baseline_then_goal(self):
         sample = {

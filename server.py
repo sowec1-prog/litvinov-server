@@ -1,7 +1,6 @@
 from flask import Flask, jsonify, request
 import hmac
 import html
-import ipaddress
 import json
 import os
 import re
@@ -21,10 +20,12 @@ from bs4 import BeautifulSoup
 app = Flask(__name__)
 TFT_FIRMWARE_MANIFEST_PATH = Path(__file__).with_name("tft_firmware_manifest.json")
 
-SKY_CACHE_TTL = 24 * 60 * 60
-SKY_CACHE_MAX = 1024
-_sky_cache = {}
-_sky_cache_lock = threading.Lock()
+SKY_LOCATION = {
+    # Approximate administrative center of Žatec (okres Louny), Czechia.
+    "latitude": 50.3274423,
+    "longitude": 13.545952,
+    "timezone": "Europe/Prague",
+}
 
 
 def _posix_abbreviation(name):
@@ -112,41 +113,12 @@ def _posix_timezone(zone_name):
 def get_tft_sky():
     if request.args.get("channel", "").strip().lower() != "sparta":
         return jsonify({"error": "unknown_sky_channel"}), 404
-    try:
-        raw_ip = request.headers.get("CF-Connecting-IP", "").strip()
-        client_ip = ipaddress.ip_address(raw_ip)
-        if not client_ip.is_global:
-            raise ValueError("non-public address")
-        key = str(client_ip)
-        now = time.monotonic()
-        with _sky_cache_lock:
-            expired_keys = [
-                cache_key for cache_key, (created_at, _) in _sky_cache.items()
-                if now - created_at >= SKY_CACHE_TTL
-            ]
-            for cache_key in expired_keys:
-                _sky_cache.pop(cache_key, None)
-            cached = _sky_cache.get(key)
-            if cached and now - cached[0] < SKY_CACHE_TTL:
-                return jsonify(cached[1])
-        response = requests.get(f"https://ipwho.is/{key}", timeout=(3, 5))
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict) or data.get("success") is not True:
-            raise ValueError("geolocation unavailable")
-        latitude, longitude = float(data["latitude"]), float(data["longitude"])
-        zone_name = data["timezone"]["id"]
-        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-            raise ValueError("invalid coordinates")
-        ZoneInfo(zone_name)
-        payload = {"available": True, "latitude": latitude, "longitude": longitude, "timezone": zone_name, "timezone_posix": _posix_timezone(zone_name)}
-        with _sky_cache_lock:
-            if len(_sky_cache) >= SKY_CACHE_MAX:
-                _sky_cache.pop(next(iter(_sky_cache)))
-            _sky_cache[key] = (now, payload)
-        return jsonify(payload)
-    except (ValueError, KeyError, TypeError, requests.RequestException, OSError):
-        return jsonify({"available": False}), 503
+    payload = {
+        "available": True,
+        **SKY_LOCATION,
+        "timezone_posix": _posix_timezone(SKY_LOCATION["timezone"]),
+    }
+    return jsonify(payload)
 
 
 # Hokej.cz rozlišuje velké `L` v parametru matchList. Bez explicitní sezóny

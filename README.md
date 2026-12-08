@@ -34,8 +34,8 @@ Endpoint pro displej: `/litvinov`.
 
 ## Sparta TFT: poloha pro oblohu spořiče
 
-`GET /api/v1/tft/sky?channel=sparta` vrací přibližné souřadnice, IANA časové pásmo a POSIX pravidlo potřebné pro místní čas. Podporovaný je pouze kanál `sparta`; neúspěšný nebo nedůvěryhodný požadavek vrátí bezpečnou chybu bez polohy.
+`GET /api/v1/tft/sky?channel=sparta` vrací pevnou přibližnou polohu středu Žatce (okres Louny), časové pásmo `Europe/Prague` a POSIX pravidlo pro místní čas. Podporovaný je pouze kanál `sparta`; ostatní kanály vracejí `404`.
 
-- Klientská IP se přijímá pouze z `CF-Connecting-IP`; `X-Forwarded-For` se nepoužívá. IP se ověří jako veřejná a aplikace ji nevrací ani trvale neukládá. V paměti slouží jako klíč cache na 24 hodin, s limitem 1 024 položek.
-- Pro geolokaci se přes HTTPS volá `ipwho.is` s veřejnou IP klienta. Poskytovatel tedy IP obdrží; jeho zásady uchovávání dat platí nezávisle na tomto serveru.
-- Při chybě provideru nebo hlavičky endpoint nevrací IP ani chybové detaily. TFT zachová poslední platnou polohu uloženou v NVS.
+- Souřadnice jsou pevně nastavené na `50.3274423, 13.545952`; endpoint nepotřebuje hlavičku s IP, nevolá geolokační službu a veřejnou IP klienta nikam neposílá.
+- Při každém úspěšném požadavku endpoint vrací `available: true`; časové pásmo i POSIX pravidlo odpovídají Žatci.
+- TFT ukládá polohu a POSIX pravidlo do NVS a při dalším startu je může použít i bez sítě.
