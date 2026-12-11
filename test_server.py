@@ -631,6 +631,20 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(older.get_json()["sha256"], "a" * 64)
         self.assertEqual(missing.status_code, 404)
 
+    def test_published_sparta_1_3_35_manifest_preserves_slavia(self):
+        client = server.app.test_client()
+        sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.33").get_json()
+        current_sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.35").get_json()
+        slavia = client.get("/api/v1/tft/firmware?channel=slavia&current=1.3.11").get_json()
+        self.assertTrue(sparta["available"])
+        self.assertEqual(sparta["version"], "1.3.35")
+        self.assertEqual(sparta["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.35.bin")
+        self.assertEqual(sparta["sha256"], "30d10a23f5135721cdbfcba5b5b53bfddc14172e6723a69339c8c4ce34566200")
+        self.assertFalse(current_sparta["available"])
+        self.assertEqual(current_sparta["version"], "1.3.35")
+        self.assertFalse(slavia["available"])
+        self.assertEqual(slavia["version"], "1.3.11")
+
     def test_football_endpoint_selects_slavia_profile(self):
         expected = {"sport": "football", "home": {"code": "SKS"}, "table_position": 1}
         with patch("server.current_tft_slavia_payload", return_value=expected):
