@@ -645,6 +645,59 @@ class ServerCacheTests(unittest.TestCase):
         self.assertFalse(slavia["available"])
         self.assertEqual(slavia["version"], "1.3.11")
 
+    def test_tft_hockey_audio_endpoint_is_disabled_without_url(self):
+        client = server.app.test_client()
+        with patch.dict("os.environ", {"TFT_HOCKEY_AUDIO_STREAM_URL": ""}, clear=False):
+            response = client.get("/api/v1/audio/hockey")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+        self.assertEqual(response.get_json(), {
+            "api_version": 1,
+            "sport": "hockey",
+            "available": False,
+            "stream_url": None,
+        })
+
+    def test_tft_hockey_audio_endpoint_exposes_configured_https_url(self):
+        client = server.app.test_client()
+        stream_url = "https://audio.example.test/live.mp3"
+        with patch.dict("os.environ", {"TFT_HOCKEY_AUDIO_STREAM_URL": stream_url}, clear=False):
+            response = client.get("/api/v1/audio/hockey")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(), {
+            "api_version": 1,
+            "sport": "hockey",
+            "available": True,
+            "stream_url": stream_url,
+        })
+
+    def test_tft_hockey_audio_endpoint_rejects_unsafe_urls(self):
+        client = server.app.test_client()
+        for stream_url in (
+            "http://audio.example.test/live.mp3",
+            "https://user:pass@audio.example.test/live.mp3",
+            "https://audio.example.test/live stream.mp3",
+        ):
+            with self.subTest(stream_url=stream_url):
+                with patch.dict("os.environ", {"TFT_HOCKEY_AUDIO_STREAM_URL": stream_url}, clear=False):
+                    response = client.get("/api/v1/audio/hockey")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.get_json()["available"], False)
+                self.assertIsNone(response.get_json()["stream_url"])
+
+    def test_tft_hockey_audio_endpoint_does_not_change_existing_hockey_feed(self):
+        client = server.app.test_client()
+        expected = {"api_version": 1, "sport": "hockey", "state": "live", "sentinel": True}
+        with patch.dict("os.environ", {"TFT_HOCKEY_AUDIO_STREAM_URL": ""}, clear=False):
+            with patch("server.current_tft_hockey_payload", return_value=expected):
+                before = client.get("/api/v1/sport/hockey")
+                audio = client.get("/api/v1/audio/hockey")
+                after = client.get("/api/v1/sport/hockey")
+        self.assertEqual(before.status_code, 200)
+        self.assertEqual(audio.status_code, 200)
+        self.assertEqual(before.get_json(), expected)
+        self.assertEqual(after.get_json(), expected)
+
     def test_football_endpoint_selects_slavia_profile(self):
         expected = {"sport": "football", "home": {"code": "SKS"}, "table_position": 1}
         with patch("server.current_tft_slavia_payload", return_value=expected):

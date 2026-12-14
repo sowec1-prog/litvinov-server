@@ -12,6 +12,7 @@ from datetime import timezone
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
@@ -19,6 +20,7 @@ from bs4 import BeautifulSoup
 
 app = Flask(__name__)
 TFT_FIRMWARE_MANIFEST_PATH = Path(__file__).with_name("tft_firmware_manifest.json")
+TFT_HOCKEY_AUDIO_STREAM_URL_ENV = "TFT_HOCKEY_AUDIO_STREAM_URL"
 
 SKY_LOCATION = {
     # Approximate administrative center of Žatec (okres Louny), Czechia.
@@ -1632,6 +1634,35 @@ def get_tft_firmware_manifest():
 @app.route("/api/v1/sport/hockey")
 def get_tft_hockey_status():
     return jsonify(current_tft_hockey_payload())
+
+
+def current_tft_hockey_audio_payload():
+    """Return the optional live audio URL without changing the existing hockey feed."""
+    stream_url = os.environ.get(TFT_HOCKEY_AUDIO_STREAM_URL_ENV, "").strip()
+    try:
+        parsed = urlsplit(stream_url)
+        available = (
+            parsed.scheme.lower() == "https"
+            and bool(parsed.hostname)
+            and parsed.username is None
+            and parsed.password is None
+            and not any(character.isspace() for character in stream_url)
+        )
+    except ValueError:
+        available = False
+    return {
+        "api_version": 1,
+        "sport": "hockey",
+        "available": available,
+        "stream_url": stream_url if available else None,
+    }
+
+
+@app.route("/api/v1/audio/hockey")
+def get_tft_hockey_audio():
+    response = jsonify(current_tft_hockey_audio_payload())
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/v1/sport/football")
