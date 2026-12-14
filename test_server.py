@@ -660,7 +660,7 @@ class ServerCacheTests(unittest.TestCase):
 
     def test_tft_hockey_audio_endpoint_exposes_configured_https_url(self):
         client = server.app.test_client()
-        stream_url = "https://audio.example.test/live.mp3"
+        stream_url = "https://audio.example.test:443/live.mp3"
         with patch.dict("os.environ", {"TFT_HOCKEY_AUDIO_STREAM_URL": stream_url}, clear=False):
             response = client.get("/api/v1/audio/hockey")
         self.assertEqual(response.status_code, 200)
@@ -670,6 +670,21 @@ class ServerCacheTests(unittest.TestCase):
             "available": True,
             "stream_url": stream_url,
         })
+
+    def test_tft_hockey_audio_endpoint_rejects_invalid_ports(self):
+        client = server.app.test_client()
+        for stream_url in (
+            "https://audio.example.test:bad/live.mp3",
+            "https://audio.example.test:0/live.mp3",
+            "https://audio.example.test:65536/live.mp3",
+            "https://audio.example.test:/live.mp3",
+        ):
+            with self.subTest(stream_url=stream_url):
+                with patch.dict("os.environ", {"TFT_HOCKEY_AUDIO_STREAM_URL": stream_url}, clear=False):
+                    response = client.get("/api/v1/audio/hockey")
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(response.get_json()["available"])
+                self.assertIsNone(response.get_json()["stream_url"])
 
     def test_tft_hockey_audio_endpoint_rejects_unsafe_urls(self):
         client = server.app.test_client()

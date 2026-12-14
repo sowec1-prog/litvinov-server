@@ -1641,9 +1641,12 @@ def current_tft_hockey_audio_payload():
     stream_url = os.environ.get(TFT_HOCKEY_AUDIO_STREAM_URL_ENV, "").strip()
     try:
         parsed = urlsplit(stream_url)
+        port = parsed.port
         available = (
             parsed.scheme.lower() == "https"
             and bool(parsed.hostname)
+            and (port is None or 1 <= port <= 65535)
+            and not parsed.netloc.endswith(":")
             and parsed.username is None
             and parsed.password is None
             and not any(character.isspace() for character in stream_url)
