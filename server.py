@@ -613,6 +613,23 @@ def live_comments(online_json):
     return [item for item in comments if isinstance(item, dict)]
 
 
+def parse_penalty_duration(raw_length):
+    """Vrátí celkový počet minut a zachovaný zápis dvojitého menšího trestu."""
+    raw = str(raw_length or "2").strip()
+    compound = re.search(r"(\d+)\s*\+\s*(\d+)", raw)
+    leading = re.match(r"(\d+)", raw)
+    if compound and compound.start() == 0:
+        minutes = int(compound.group(1)) + int(compound.group(2))
+    elif leading:
+        minutes = int(leading.group(1))
+    elif compound:
+        minutes = int(compound.group(1)) + int(compound.group(2))
+    else:
+        minutes = 2
+    display = f"{compound.group(1)}+{compound.group(2)}" if compound else str(minutes)
+    return minutes, display
+
+
 def text_transfer_started(online_json):
     """Text přenos je živý až po explicitním hlášení úvodního buly.
 
@@ -965,8 +982,8 @@ def extract_live_state(online_json, match, match_html=None):
                 penalty = detail.get("player1", {}).get("penalties", {}).get("penalty", {})
                 if isinstance(penalty, list):
                     penalty = penalty[0]
-                minutes = int(penalty.get("@attributes", {}).get("length", "2") or 2)
-                active.append({"team": penalty_team, "player": player, "until": game_seconds(item.get("time")) + minutes * 60, "length": minutes, "duration": minutes})
+                minutes, duration_label = parse_penalty_duration(penalty.get("@attributes", {}).get("length", "2"))
+                active.append({"team": penalty_team, "player": player, "until": game_seconds(item.get("time")) + minutes * 60, "length": minutes, "duration": minutes, "duration_label": duration_label})
         elif " v plnem poctu" in normalized:
             # „Pardubice jsou v plném počtu“ / „Litvínov je v plném počtu“
             # je explicitní konec oslabení: pro OLED zrušíme indikátor trestu daného týmu.
@@ -991,6 +1008,8 @@ def extract_live_state(online_json, match, match_html=None):
                         active.remove(candidate)
                     else:  # dvojitý menší: zruší se první dvouminutová část, druhá zůstává.
                         candidate["length"] = 2
+                        candidate["duration"] = 2
+                        candidate["duration_label"] = "2"
                         candidate["until"] -= 120
                 goal = {"scorer": scorer, "team": team, "event_id": item_attrs.get("id", ""), "written_epoch": comment_written_epoch(item)}
                 last_goal = goal
@@ -1049,8 +1068,9 @@ def extract_live_state(online_json, match, match_html=None):
         if penalty:
             name = str(penalty.get("player") or "").strip()
             duration = int(penalty.get("duration", penalty.get("length", 2)) or 2)
+            duration_label = str(penalty.get("duration_label") or duration)
             if name:
-                penalty_player = f"{name} – {duration} min."
+                penalty_player = f"{name} – {duration_label} min."
     empty_net = empty_net_status(comments, match["home"], match["away"])
 
     audio_cue = ""

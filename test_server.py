@@ -235,6 +235,63 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual((payload["score_home"], payload["score_away"]), (1, 0))
         self.assertEqual(payload["event_id"], "event-1")
 
+    def test_double_minor_preserves_two_plus_two_display_duration(self):
+        match = {
+            "home": "Kometa", "away": "HC VERVA Litvínov",
+            "score_home": 0, "score_away": 0, "match_id": "2928440",
+        }
+        penalty = {
+            "@attributes": {"id": "71432489", "label": "penalty", "score1": "0", "score2": "0"},
+            "time": "08:55",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "KOM"}},
+                "player1": {
+                    "@attributes": {"firstname": "Tomáš", "surname": "Selič"},
+                    "penalties": {"penalty": {"@attributes": {"length": "4 2+2"}}},
+                },
+            }},
+        }
+        current = {
+            "@attributes": {"id": "current", "label": "normal", "score1": "0", "score2": "0"},
+            "time": "09:00", "details": {}, "message": "Hra pokračuje.",
+        }
+        payload = server.extract_live_state({"comments": {"comment": [current, penalty]}}, match)
+        self.assertEqual(payload["penalty_player"], "Tomáš Selič – 2+2 min.")
+
+    def test_double_minor_does_not_block_later_goal_event(self):
+        match = {
+            "home": "Kometa", "away": "HC VERVA Litvínov",
+            "score_home": 0, "score_away": 0, "match_id": "2928440",
+        }
+        double_minor = {
+            "@attributes": {"id": "71432489", "label": "penalty", "score1": "0", "score2": "0"},
+            "time": "08:55",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "KOM"}},
+                "player1": {
+                    "@attributes": {"firstname": "Tomáš", "surname": "Selič"},
+                    "penalties": {"penalty": {"@attributes": {"length": "4 2+2"}}},
+                },
+            }},
+        }
+        goal = {
+            "@attributes": {"id": "71432608", "label": "goal", "score1": "0", "score2": "1"},
+            "time": "11:04",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "LIT"}},
+                "player1": {"@attributes": {"name": "Koblasa"}},
+            }},
+            "message": "Litvínov právě vstřelil branku.",
+        }
+        current = {
+            "@attributes": {"id": "current", "label": "normal", "score1": "0", "score2": "1"},
+            "time": "11:04", "details": {}, "message": "Hra pokračuje.",
+        }
+        payload = server.extract_live_state({"comments": {"comment": [current, goal, double_minor]}}, match)
+        self.assertEqual((payload["score_home"], payload["score_away"]), (0, 1))
+        self.assertEqual(payload["event_id"], "71432608")
+        self.assertEqual(payload["audio_cue"], "lit_goal")
+
     def test_empty_net_status_uses_latest_unresolved_goalie_pull(self):
         comments = [
             {"@attributes": {"id": "new", "label": "normal"}, "time": "58:40", "details": [], "message": "Litvínov je v plném počtu."},
