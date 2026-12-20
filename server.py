@@ -500,7 +500,7 @@ def parse_next_match(html_text):
             "is_match_day": is_match_day,
             "score_home": 0,
             "score_away": 0,
-            "last_goal_scorer": "DALŠÍ ZÁPAS",
+            "last_goal_scorer": "",
             "last_goal_team": "",
             "last_goal_code": "",
             "event_id": "",
@@ -589,7 +589,7 @@ def parse_verva_next_match(html_text):
             "is_match_day": start.date() == now.date(),
             "score_home": 0,
             "score_away": 0,
-            "last_goal_scorer": "DALSI ZAPAS",
+            "last_goal_scorer": "",
             "last_goal_team": "",
             "last_goal_code": "",
             "event_id": "",
@@ -773,7 +773,7 @@ def final_whistle_epoch(online_json):
 # Po závěrečné siréně držíme výsledek 10 minut; potom OLED střídá další termín a logo.
 FINISHED_DISPLAY_SECONDS = 600
 COMMERCIAL_BREAK_SECONDS = 30
-OPPONENT_GOAL_DISPLAY_SECONDS = 15
+GOAL_CUE_SECONDS = 30
 
 
 def finished_payload(match, online_json, finished_at):
@@ -811,13 +811,7 @@ def comment_written_epoch(comment):
         return 0
 
 
-def show_opponent_goal_temporarily(last_goal, lit_side, now_epoch):
-    """Soupeřův střelec je na OLEDu jen krátce, pak se vrátí poslední LIT gól."""
-    return (
-        bool(last_goal["event_id"])
-        and last_goal["team"] != lit_side
-        and now_epoch < last_goal.get("written_epoch", 0) + OPPONENT_GOAL_DISPLAY_SECONDS
-    )
+
 
 
 def parse_last_goal(match_html, home_name):
@@ -846,25 +840,41 @@ def parse_last_goal(match_html, home_name):
     return {"scorer": scorer, "team": "home", "event_id": f"last-lit-goal-{scorer}", "written_epoch": 0}
 
 
-def commercial_break_until_epoch(comments, now_epoch=None):
-    """Pevný 30s interval od poslední zprávy „komerční přestávka“.
-
-    Textový přenos nemá samostatnou událost konce pauzy. Čas se proto kotví do
-    timestampu Hokej.cz, aby se při každém pollu neprodloužil znovu o 30 sekund.
-    """
+def commercial_break_active(comments, now_epoch=None):
+    """Komerční pauza trvá, dokud se v přenosu neposune herní čas."""
     if now_epoch is None:
         now_epoch = int(datetime.now(ZoneInfo("Europe/Prague")).timestamp())
-    for item in comments:  # Nejnovější zpráva je první.
-        if "komercni prestavka" not in odstran_diakritiku(message_text(item)).lower():
-            continue
-        written = item.get("@attributes", {}).get("written", "")
+    marker_index = next((
+        index for index, item in enumerate(comments)
+        if "komercni prestavka" in odstran_diakritiku(message_text(item)).lower()
+    ), None)
+    if marker_index is None:
+        return False
+
+    marker = comments[marker_index]
+    marker_time = str(marker.get("time") or "")
+    if not re.fullmatch(r"\d+:\d{2}", marker_time):
+        written = marker.get("@attributes", {}).get("written", "")
         try:
             started = datetime.strptime(written, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo("Europe/Prague"))
-        except ValueError:
-            return 0
+        except (TypeError, ValueError):
+            return False
         until = int((started + timedelta(seconds=COMMERCIAL_BREAK_SECONDS)).timestamp())
-        return until if now_epoch < until else 0
-    return 0
+        return now_epoch < until
+
+    marker_seconds = game_seconds(marker_time)
+    for item in comments[:marker_index]:  # newer Hokej.cz events precede the marker
+        item_time = item.get("time")
+        if game_seconds(item_time) > marker_seconds:
+            return False
+        if isinstance(item_time, dict) and item_time.get("@attributes", {}).get("period"):
+            return False
+        if str(item_time or "").upper() in {"EOT", "END", "FINAL"}:
+            return False
+        normalized = odstran_diakritiku(message_text(item)).lower()
+        if any(phrase in normalized for phrase in ("konec zapasu", "utkani skoncilo", "zapas skoncil", "hra pokracuje", "puk je ve hre")):
+            return False
+    return True
 
 
 def overtime_active(comments):
@@ -948,10 +958,9 @@ def extract_live_state(online_json, match, match_html=None):
         if display_clock == "PRESTAVKA":
             display_clock = "CEKAM NA TEXT"
     overtime = overtime_active(comments)
-    commercial_break_until = commercial_break_until_epoch(comments)
-    commercial_break = commercial_break_until > 0
+    commercial_break = commercial_break_active(comments, now_epoch)
     if commercial_break:
-        intermission, intermission_until_epoch, intermission_note = True, commercial_break_until, "$ KOMERCNI PRESTAVKA"
+        intermission, intermission_until_epoch, intermission_note = True, 0, "$ KOMERCNI PRESTAVKA"
     home_code = team_code(match["home"])
     away_code = team_code(match["away"])
     home_source_codes = team_source_codes(match["home"])
@@ -995,7 +1004,10 @@ def extract_live_state(online_json, match, match_html=None):
                 detail = next((entry for entry in detail if isinstance(entry, dict)), {})
             if not isinstance(detail, dict):
                 detail = {}
-            scorer = detail.get("player1", {}).get("@attributes", {}).get("name", "")
+            player_attrs = detail.get("player1", {}).get("@attributes", {})
+            first_name = str(player_attrs.get("firstname") or "").strip()
+            surname = str(player_attrs.get("surname") or "").strip()
+            scorer = " ".join(part for part in (first_name, surname) if part) or str(player_attrs.get("name") or "")
             if scorer:
                 # Pravidlo 16.2: jen tým ve skutečném početním oslabení po inkasovaném
                 # gólu ztratí menší trest, a to ten s nejkratším zbývajícím časem.
@@ -1011,7 +1023,7 @@ def extract_live_state(online_json, match, match_html=None):
                         candidate["duration"] = 2
                         candidate["duration_label"] = "2"
                         candidate["until"] -= 120
-                goal = {"scorer": scorer, "team": team, "event_id": item_attrs.get("id", ""), "written_epoch": comment_written_epoch(item)}
+                goal = {"scorer": scorer, "team": team, "event_id": item_attrs.get("id", ""), "written_epoch": comment_written_epoch(item), "time_seconds": game_seconds(item.get("time"))}
                 last_goal = goal
                 if team == lit_side:
                     last_lit_goal = goal
@@ -1074,9 +1086,19 @@ def extract_live_state(online_json, match, match_html=None):
     empty_net = empty_net_status(comments, match["home"], match["away"])
 
     audio_cue = ""
-    if last_goal["event_id"]:
+    newest_attrs = newest.get("@attributes", {})
+    newest_clock = game_seconds(newest.get("time"))
+    goal_clock = last_goal.get("time_seconds", 0)
+    goal_is_current = (
+        (newest_attrs.get("label") == "goal" and newest_attrs.get("id") == last_goal["event_id"])
+        or (goal_clock > 0 and newest_clock == goal_clock)
+    )
+    goal_written = last_goal.get("written_epoch", 0)
+    cue_is_fresh = not goal_written or now_epoch <= goal_written + GOAL_CUE_SECONDS
+    if last_goal["event_id"] and goal_is_current and cue_is_fresh:
         audio_cue = "lit_goal" if last_goal["team"] == lit_side else "conceded_goal"
-    display_goal = last_goal if last_goal["team"] == lit_side or show_opponent_goal_temporarily(last_goal, lit_side, now_epoch) else last_lit_goal
+    # Last-goal metadata describes the most recent real goal, regardless of team or period.
+    display_goal = last_goal if last_goal["event_id"] else last_lit_goal
 
     return {
         **match,
@@ -1096,14 +1118,10 @@ def extract_live_state(online_json, match, match_html=None):
         "intermission_note": intermission_note,
         "score_home": int(attrs.get("score1", match["score_home"])),
         "score_away": int(attrs.get("score2", match["score_away"])),
-        # OLED firmware displays last_goal_* on its live information row. During
-        # an active power play that row must show the current advantage, not a
-        # stale scorer from an earlier goal. Audio still uses event_id/audio_cue.
-        # Empty net gets precedence so it is visible even if the opponent has an
-        # active penalty; a numeric 6:5 is intentionally not guessed from prose.
-        "last_goal_scorer": empty_net or power_play if active else empty_net or "PRODLOUZENI" if overtime else odstran_diakritiku(display_goal["scorer"]),
-        "last_goal_team": "" if (empty_net or overtime) else display_goal["team"],
-        "last_goal_code": "" if (empty_net or active or overtime) else home_code if display_goal["team"] == "home" else away_code if display_goal["team"] == "away" else "",
+        # Goal fields contain only the latest semantic goal; penalties and goalie pull remain separate states.
+        "last_goal_scorer": odstran_diakritiku(display_goal["scorer"]) if display_goal["scorer"] else "",
+        "last_goal_team": display_goal["team"],
+        "last_goal_code": home_code if display_goal["team"] == "home" else away_code if display_goal["team"] == "away" else "",
         "event_id": last_goal["event_id"] or attrs.get("id", ""),
         "power_play": power_play,
         "penalties": [{"team": p["team"], "player": p["player"]} for p in active],

@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from unittest.mock import patch
 import requests
@@ -219,6 +219,26 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(match["home"], "Motor Č. Budějovice")
         self.assertEqual(match["home_display"], "Motor C. Budejovice")
 
+    def test_scheduled_next_match_does_not_put_heading_in_goal_fields(self):
+        hokej_schedule = '''<table><tr class="js-preview__link" data-href="/zapas/123">
+          <td class="preview__name"><a>HC Vítkovice Ridera VIT</a></td>
+          <td class="preview__desktop">ÚT 22. 12. 17:30</td>
+          <td class="preview__name"><a>HC VERVA Litvínov LIT</a></td>
+        </tr></table>'''
+        club_schedule = '''<table><tr class="u-clickable">
+          <td>1</td><td>22. 12. 2099</td><td>Extraliga</td>
+          <td>HC VERVA Litvínov</td><td>HC Vítkovice Ridera</td><td>17:30</td>
+        </tr></table>'''
+        with patch("server.parse_scheduled_epoch", return_value=(0, 0, False)):
+            matches = [server.parse_next_match(hokej_schedule), server.parse_verva_next_match(club_schedule)]
+
+        for match in matches:
+            payload = server.build_tft_hockey_payload(match)
+            self.assertEqual(match["last_goal_scorer"], "")
+            self.assertEqual(match["last_goal_team"], "")
+            self.assertEqual(match["last_goal_code"], "")
+            self.assertEqual(payload["live_event"], "")
+            self.assertEqual(payload["live_event_code"], "")
 
     def test_live_payload_ignores_string_metadata_from_hokej_comments(self):
         match = {
@@ -292,6 +312,50 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(payload["event_id"], "71432608")
         self.assertEqual(payload["audio_cue"], "lit_goal")
 
+    def test_final_overtime_goal_keeps_real_scorer_and_team(self):
+        goal = {
+            "@attributes": {"id": "71474812", "label": "goal", "score1": "4", "score2": "3"},
+            "time": "61:23",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "LIT"}},
+                "player1": {"@attributes": {"firstname": "David", "surname": "Kaše", "name": "D. Kaše"}},
+            }},
+            "message": "Litvínov právě vstřelil branku.",
+        }
+        final_summary = {
+            "@attributes": {"id": "71475023", "label": "normal", "score1": "4", "score2": "3"},
+            "time": "EOT", "details": {}, "message": "Konec zápasu.",
+        }
+        match = {"home": "HC VERVA Litvínov", "away": "HC Dynamo Pardubice", "score_home": 3, "score_away": 3}
+
+        payload = server.extract_live_state({"comments": {"comment": [final_summary, goal]}}, match)
+
+        self.assertEqual(payload["last_goal_scorer"], "David Kase")
+        self.assertEqual(payload["last_goal_team"], "home")
+        self.assertEqual(payload["last_goal_code"], "LIT")
+
+    def test_overtime_comment_does_not_emit_stale_goal_cue(self):
+        goal = {
+            "@attributes": {"id": "71474603", "label": "goal", "score1": "3", "score2": "3"},
+            "time": "59:53",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "LIT"}},
+                "player1": {"@attributes": {"firstname": "Petr", "surname": "Koblasa", "name": "Koblasa"}},
+            }},
+            "message": "Litvínov právě vstřelil branku.",
+        }
+        overtime = {
+            "@attributes": {"id": "71474762", "label": "time", "score1": "3", "score2": "3"},
+            "time": "60:01", "details": {}, "message": "Začalo prodloužení.",
+        }
+        match = {"home": "HC VERVA Litvínov", "away": "HC Dynamo Pardubice", "score_home": 3, "score_away": 3}
+
+        upstream = server.extract_live_state({"comments": {"comment": [overtime, goal]}}, match)
+        payload = server.build_tft_hockey_payload(upstream)
+
+        self.assertEqual(payload["audio_cue"], "")
+        self.assertEqual(payload["goal_side"], "")
+
     def test_empty_net_status_uses_latest_unresolved_goalie_pull(self):
         comments = [
             {"@attributes": {"id": "new", "label": "normal"}, "time": "58:40", "details": [], "message": "Litvínov je v plném počtu."},
@@ -316,12 +380,27 @@ class ServerCacheTests(unittest.TestCase):
         comment = {"details": {"detail": {"opponent": {"@attributes": {"code": "HKM"}}}}}
         self.assertEqual(server.comment_team(comment, "Mountfield HK"), "home")
 
-    def test_commercial_break_is_fixed_thirty_seconds_from_marker(self):
-        marker = {"@attributes": {"written": "2026-10-04 18:00:00"}, "time": "15:27", "message": "Hra je přerušena a následuje komerční přestávka."}
-        resumed = {"@attributes": {"written": "2026-10-04 18:00:10"}, "time": "15:51", "message": "Další herní akce."}
-        start = int(datetime(2026, 10, 4, 18, 0, 0, tzinfo=ZoneInfo("Europe/Prague")).timestamp())
-        self.assertEqual(server.commercial_break_until_epoch([resumed, marker], now_epoch=start + 20), start + 30)
-        self.assertEqual(server.commercial_break_until_epoch([resumed, marker], now_epoch=start + 31), 0)
+    def test_commercial_break_stays_active_until_game_clock_advances(self):
+        written = (datetime.now(ZoneInfo("Europe/Prague")) - timedelta(seconds=90)).strftime("%Y-%m-%d %H:%M:%S")
+        marker = {
+            "@attributes": {"id": "commercial-50-12", "label": "normal", "written": written, "score1": "2", "score2": "2"},
+            "time": "50:12", "message": "Hra je přerušena a následuje komerční přestávka.",
+        }
+        same_clock = {
+            "@attributes": {"id": "same-clock", "label": "normal", "score1": "2", "score2": "2"},
+            "time": "50:12", "message": "Hráči čekají na vhazování.",
+        }
+        resumed = {
+            "@attributes": {"id": "resumed", "label": "normal", "score1": "2", "score2": "2"},
+            "time": "50:13", "message": "Hra pokračuje.",
+        }
+        match = {"home": "HC VERVA Litvínov", "away": "HC Dynamo Pardubice", "score_home": 2, "score_away": 2}
+
+        during = server.extract_live_state({"comments": {"comment": [same_clock, marker]}}, match)
+        after = server.extract_live_state({"comments": {"comment": [resumed, same_clock, marker]}}, match)
+
+        self.assertTrue(during["commercial_break"])
+        self.assertFalse(after["commercial_break"])
 
     def test_finds_last_litvinov_scorer_from_match_detail(self):
         html = """<table><tr><td>10:00</td><td>LIT</td><td><a href='/hrac/1'>Ondřej Kaše</a></td></tr><tr><td>12:00</td><td>KLA</td><td><a href='/hrac/2'>Niko Ojamäki</a></td></tr></table>"""
@@ -329,12 +408,26 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(goal["scorer"], "Ondřej Kaše")
         self.assertEqual(goal["team"], "home")
 
-    def test_opponent_goal_is_shown_only_for_fifteen_seconds_then_lit_goal_returns(self):
-        lit_goal = {"event_id": "lit", "team": "home", "written_epoch": 1_000}
-        away_goal = {"event_id": "away", "team": "away", "written_epoch": 1_010}
-        self.assertTrue(server.show_opponent_goal_temporarily(away_goal, "home", 1_024))
-        self.assertFalse(server.show_opponent_goal_temporarily(away_goal, "home", 1_025))
-        self.assertFalse(server.show_opponent_goal_temporarily(lit_goal, "home", 1_005))
+
+
+    def test_opponent_goal_remains_last_goal_after_display_window(self):
+        written = (datetime.now(ZoneInfo("Europe/Prague")) - timedelta(seconds=90)).strftime("%Y-%m-%d %H:%M:%S")
+        goal = {
+            "@attributes": {"id": "goal-cervenka-26-32", "label": "goal", "written": written, "score1": "2", "score2": "2"},
+            "time": "26:32",
+            "details": {"detail": {
+                "opponent": {"@attributes": {"code": "PCE"}},
+                "player1": {"@attributes": {"firstname": "Roman", "surname": "Červenka", "name": "Červenka"}},
+            }},
+            "message": "Pardubice právě vstřelily branku.",
+        }
+        match = {"home": "HC VERVA Litvínov", "away": "HC Dynamo Pardubice", "score_home": 2, "score_away": 2}
+
+        payload = server.extract_live_state({"comments": {"comment": [goal]}}, match)
+
+        self.assertEqual(payload["last_goal_scorer"], "Roman Cervenka")
+        self.assertEqual(payload["last_goal_team"], "away")
+        self.assertEqual(payload["last_goal_code"], "PCE")
 
     def test_penalty_indicator_uses_full_czech_label(self):
         self.assertEqual("TREST-" + "/".join(["LIT"]), "TREST-LIT")
