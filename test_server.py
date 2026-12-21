@@ -781,17 +781,17 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(older.get_json()["sha256"], "a" * 64)
         self.assertEqual(missing.status_code, 404)
 
-    def test_published_sparta_1_3_37_manifest_preserves_slavia(self):
+    def test_published_sparta_1_3_38_manifest_preserves_slavia(self):
         client = server.app.test_client()
-        sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.36").get_json()
-        current_sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.37").get_json()
+        sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.37").get_json()
+        current_sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.38").get_json()
         slavia = client.get("/api/v1/tft/firmware?channel=slavia&current=1.3.11").get_json()
         self.assertTrue(sparta["available"])
-        self.assertEqual(sparta["version"], "1.3.37")
-        self.assertEqual(sparta["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.37.bin")
-        self.assertEqual(sparta["sha256"], "edca982cfcc6d21d2e1c6b798a260ac7a4d1bbf8e878dd9cd893be1b9d10c5ae")
+        self.assertEqual(sparta["version"], "1.3.38")
+        self.assertEqual(sparta["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.38.bin")
+        self.assertEqual(sparta["sha256"], "c99133f27b21c85e1a5da682bec8481ebf0d146d2eec194ad0611342830e3dde")
         self.assertFalse(current_sparta["available"])
-        self.assertEqual(current_sparta["version"], "1.3.37")
+        self.assertEqual(current_sparta["version"], "1.3.38")
         self.assertFalse(slavia["available"])
         self.assertEqual(slavia["version"], "1.3.11")
 
