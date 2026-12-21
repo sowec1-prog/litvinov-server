@@ -781,19 +781,24 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(older.get_json()["sha256"], "a" * 64)
         self.assertEqual(missing.status_code, 404)
 
-    def test_published_sparta_1_3_38_manifest_preserves_slavia(self):
+    def test_published_sparta_1_3_39_and_slavia_1_3_12_manifest(self):
         client = server.app.test_client()
-        sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.37").get_json()
-        current_sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.38").get_json()
+        sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.38").get_json()
+        current_sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.39").get_json()
         slavia = client.get("/api/v1/tft/firmware?channel=slavia&current=1.3.11").get_json()
+        current_slavia = client.get("/api/v1/tft/firmware?channel=slavia&current=1.3.12").get_json()
         self.assertTrue(sparta["available"])
-        self.assertEqual(sparta["version"], "1.3.38")
-        self.assertEqual(sparta["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.38.bin")
-        self.assertEqual(sparta["sha256"], "c99133f27b21c85e1a5da682bec8481ebf0d146d2eec194ad0611342830e3dde")
+        self.assertEqual(sparta["version"], "1.3.39")
+        self.assertEqual(sparta["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.39.bin")
+        self.assertEqual(sparta["sha256"], "432183dfe471ed178a22bf64b03dbd8d3c23016604d2ea560dbcde04611adac7")
         self.assertFalse(current_sparta["available"])
-        self.assertEqual(current_sparta["version"], "1.3.38")
-        self.assertFalse(slavia["available"])
-        self.assertEqual(slavia["version"], "1.3.11")
+        self.assertEqual(current_sparta["version"], "1.3.39")
+        self.assertTrue(slavia["available"])
+        self.assertEqual(slavia["version"], "1.3.12")
+        self.assertEqual(slavia["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/slavia/1.3.12.bin")
+        self.assertEqual(slavia["sha256"], "afeddc4ef9dcdfadb825ece3da6b708a48fb1910623ec6c27ac4cf7077ba5439")
+        self.assertFalse(current_slavia["available"])
+        self.assertEqual(current_slavia["version"], "1.3.12")
 
     def test_tft_hockey_audio_endpoint_is_disabled_without_url(self):
         client = server.app.test_client()
