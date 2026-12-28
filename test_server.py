@@ -95,13 +95,13 @@ class ServerCacheTests(unittest.TestCase):
         payload = server.finished_payload(match, online, 1_000)
         self.assertEqual((payload["score_home"], payload["score_away"]), (2, 3))
 
-    def test_finished_payload_keeps_final_score_for_ten_minutes(self):
+    def test_finished_payload_keeps_final_score_for_five_minutes(self):
         match = {"home": "HC VERVA Litvinov LIT", "away": "Trinec TRI"}
         payload = server.finished_payload(match, {}, 1_000_000)
         self.assertEqual(payload["state"], "finished")
         self.assertEqual(payload["game_clock"], "KONEC ZAPASU")
-        self.assertEqual(server.FINISHED_DISPLAY_SECONDS, 600)
-        self.assertEqual(payload["finished_until_epoch"], 1_000_600)
+        self.assertEqual(server.FINISHED_DISPLAY_SECONDS, 300)
+        self.assertEqual(payload["finished_until_epoch"], 1_000_300)
 
     def test_uses_known_text_transfer_id_for_trinec_litvinov(self):
         start = datetime(2026, 10, 2, 17, 0, tzinfo=ZoneInfo("Europe/Prague"))
@@ -684,6 +684,105 @@ class ServerCacheTests(unittest.TestCase):
         after = server.extract_live_state({"comments": {"comment": comments_after_return}}, match)
         self.assertEqual(after["penalty_state"], "")
         self.assertEqual(after["penalty_player"], "")
+
+    def test_disallowed_goal_challenge_replay_and_next_goal_same_clock(self):
+        match = {"home": "HC VERVA Litvínov", "away": "Liberec", "score_home": 1, "score_away": 0}
+        def event(event_id, clock, label, message, score1, scorer=""):
+            item = {"@attributes": {"id": event_id, "label": label, "score1": str(score1), "score2": "0"},
+                    "time": clock, "message": message}
+            if scorer:
+                item["details"] = {"detail": {"player1": {"@attributes": {"name": scorer}}}}
+            return item
+        rejected = event("goal-no", "16:51", "goal", "Gól neplatí po trenérské výzvě.", 2, "Jan Novák")
+        resumed = event("resume", "16:51", "normal", "Po přezkoumání gól neuznán. Hra pokračuje.", 1)
+        next_goal = event("goal-yes", "17:09", "goal", "Gól Litvínova!", 2, "Petr Čajka")
+        for comments, expected_clock, expected_score, expected_goal in (
+            ([rejected], "16:51", 1, ""),
+            ([resumed, rejected], "16:51", 1, ""),
+            ([next_goal, resumed, rejected], "17:09", 2, "Petr Cajka"),
+        ):
+            result = server.extract_live_state({"comments": {"comment": comments}}, match)
+            self.assertEqual(result["game_clock"], expected_clock)
+            self.assertEqual(result["score_home"], expected_score)
+            self.assertEqual(result["last_goal_scorer"], expected_goal)
+            self.assertEqual(result["audio_cue"], "lit_goal" if expected_goal else "")
+
+    def test_both_penalty_names_preserve_utf8_in_tft_payload(self):
+        match = {"home": "Mountfield HK", "away": "HC VERVA Litvínov", "score_home": 0, "score_away": 0}
+        def penalty(event_id, clock, name):
+            return {"@attributes": {"id": event_id, "label": "penalty"}, "time": clock,
+                    "details": {"detail": {"opponent": {"@attributes": {"code": "LIT"}},
+                    "player1": {"@attributes": {"name": name}, "penalties": {"penalty": {"@attributes": {"length": "2"}}}}}},
+                    "message": f"Vyloučení: {name} – 2 min."}
+        result = server.extract_live_state({"comments": {"comment": [
+            penalty("p2", "16:52", "Pavel Čajan"), penalty("p1", "16:51", "Petr Koblasa")]}}, match)
+        payload = server.build_tft_hockey_payload(result)
+        self.assertIn("Čajan", payload["penalty_player"])
+        self.assertIn("Petr Koblasa", payload["penalty_player"])
+        self.assertIn("Pavel Čajan", payload["penalty_player"])
+        self.assertNotIn("+1", payload["penalty_text"])
+        self.assertIn("Koblasa", payload["penalty_text"])
+        self.assertIn("Cajan", payload["penalty_text"])
+
+    def test_challenge_cancels_previously_reported_goal_without_delaying_next_goal(self):
+        match = {"home": "HC VERVA Litvínov", "away": "Liberec", "score_home": 1, "score_away": 0}
+        goal = {"@attributes": {"id": "old", "label": "goal", "score1": "2", "score2": "0"},
+                "time": "16:51", "message": "Gól Litvínova!",
+                "details": {"detail": {"player1": {"@attributes": {"name": "Jan Novák"}}}}}
+        canceled = {"@attributes": {"id": "review", "label": "normal", "score1": "1", "score2": "0"},
+                    "time": "16:51", "message": "Po trenérské výzvě gól neplatí."}
+        accepted = {"@attributes": {"id": "new", "label": "goal", "score1": "2", "score2": "0"},
+                    "time": "17:09", "message": "Gól Litvínova!",
+                    "details": {"detail": {"player1": {"@attributes": {"name": "Petr Čajka"}}}}}
+        after_review = server.extract_live_state({"comments": {"comment": [canceled, goal]}}, match)
+        self.assertEqual(after_review["last_goal_scorer"], "")
+        self.assertEqual(after_review["audio_cue"], "")
+        self.assertEqual(after_review["score_home"], 1)
+        after_next = server.extract_live_state({"comments": {"comment": [accepted, canceled, goal]}}, match)
+        self.assertEqual(after_next["game_clock"], "17:09")
+        self.assertEqual(after_next["last_goal_scorer"], "Petr Cajka")
+        self.assertEqual(after_next["audio_cue"], "lit_goal")
+
+    def test_finished_game_falls_back_to_december_30_schedule_at_live_endpoint(self):
+        schedule = '''<table><tr class="u-clickable">
+            <td>35. kolo</td><td>st 30. 12. 2026</td><td>Extraliga</td>
+            <td>HC VERVA Litvínov</td><td>Liberec</td><td><strong>17:30</strong></td>
+        </tr></table>'''
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 28, 20, 0, tzinfo=tz)
+        with patch("server.request_text", side_effect=[requests.exceptions.HTTPError("403"), schedule]), \
+             patch("server.datetime", FixedDatetime), patch("server.add_table_position", side_effect=lambda value: value):
+            response = server.app.test_client().get("/api/live")
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(payload["state"], "scheduled")
+        self.assertEqual(payload["game_clock"], "30. 12. 17:30")
+        self.assertEqual(payload["home"], "HC VERVA Litvínov")
+        self.assertEqual(payload["away"], "Liberec")
+        self.assertIn("Litvínov".encode("utf-8"), response.data)
+        self.assertEqual(response.get_json()["home"], "HC VERVA Litvínov")
+
+    def test_ended_match_uses_next_club_schedule_at_live_endpoint(self):
+        ended_schedule = '''<tr class="js-preview__link" data-href="/zapas/123">
+            <td class="preview__name">HC VERVA Litvínov LIT</td>
+            <td class="preview__score">1</td><td class="preview__score">0</td>
+            <td class="preview__name">Liberec LIB</td></tr>'''
+        club_schedule = '''<tr class="u-clickable"><td>35. kolo</td>
+            <td>30. 12. 2026</td><td>Extraliga</td><td>HC VERVA Litvínov</td>
+            <td>Liberec</td><td>17:30</td></tr>'''
+        ended_online = '{"comments":{"comment":[{"@attributes":{"id":"end","score1":"1","score2":"0","written":"2026-12-28 18:00:00"},"time":"60:00","message":"Konec zápasu."},{"@attributes":{"id":"start"},"time":"00:00","message":"Utkání právě začalo."}]}}'
+        class FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 12, 28, 20, 0, tzinfo=tz)
+        with patch("server.request_text", side_effect=[ended_schedule, ended_online, club_schedule]), \
+             patch("server.datetime", FixedDatetime), patch("server.add_table_position", side_effect=lambda value: value):
+            response = server.app.test_client().get("/api/live")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["state"], "scheduled")
+        self.assertEqual(response.get_json()["game_clock"], "30. 12. 17:30")
 
     def test_chance_sparta_table_position_reads_official_row_only(self):
         html = '''<table><tr class="position1"><td class="position">1</td><td>Other</td></tr>

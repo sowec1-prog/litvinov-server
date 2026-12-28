@@ -19,6 +19,7 @@ import requests
 from bs4 import BeautifulSoup
 
 app = Flask(__name__)
+app.json.ensure_ascii = False  # Send Czech names as UTF-8 bytes in JSON.
 TFT_FIRMWARE_MANIFEST_PATH = Path(__file__).with_name("tft_firmware_manifest.json")
 TFT_HOCKEY_AUDIO_STREAM_URL_ENV = "TFT_HOCKEY_AUDIO_STREAM_URL"
 
@@ -770,14 +771,14 @@ def final_whistle_epoch(online_json):
     return 0
 
 
-# Po závěrečné siréně držíme výsledek 10 minut; potom OLED střídá další termín a logo.
-FINISHED_DISPLAY_SECONDS = 600
+# Po závěrečné siréně držíme výsledek 5 minut; potom zobrazíme další termín.
+FINISHED_DISPLAY_SECONDS = 300
 COMMERCIAL_BREAK_SECONDS = 30
 GOAL_CUE_SECONDS = 30
 
 
 def finished_payload(match, online_json, finished_at):
-    """Konec zápasu zůstane na OLED 10 minut; finální skóre bere z live přenosu."""
+    """Konec zápasu zůstane pět minut; finální skóre bere z live přenosu."""
     home_code = team_code(match["home"]) or "LIT"
     away_code = team_code(match["away"]) or "?"
     score_home, score_away = match.get("score_home", 0), match.get("score_away", 0)
@@ -800,6 +801,7 @@ def finished_payload(match, online_json, finished_at):
         "penalty_indicator": "",
         "penalties": [],
         "finished_until_epoch": finished_at + FINISHED_DISPLAY_SECONDS,
+        "server_epoch": int(datetime.now(ZoneInfo("Europe/Prague")).timestamp()),
     }
 
 
@@ -969,6 +971,21 @@ def extract_live_state(online_json, match, match_html=None):
     lit_side = "home" if "litv" in odstran_diakritiku(match["home"]).lower() or "verva" in odstran_diakritiku(match["home"]).lower() else "away"
     last_goal = {"scorer": "", "team": "", "event_id": "", "written_epoch": 0}
     last_lit_goal = {"scorer": "", "team": "", "event_id": "", "written_epoch": 0}
+    disallowed_goals = set()
+    goal_at_clock = {}
+    cancellation_markers = ("gol neplati", "gol neuznan", "gol nebyl uznan", "branka neplati", "branka neuznana")
+
+    for item in chronological:
+        item_attrs = item.get("@attributes", {})
+        clock = game_seconds(item.get("time"))
+        normalized = odstran_diakritiku(message_text(item)).lower()
+        if item_attrs.get("label") == "goal":
+            if any(marker in normalized for marker in cancellation_markers):
+                disallowed_goals.add(item_attrs.get("id", ""))
+            else:
+                goal_at_clock[clock] = item_attrs.get("id", "")
+        elif any(marker in normalized for marker in cancellation_markers):
+            disallowed_goals.add(goal_at_clock.get(clock, ""))
 
     for item in chronological:
         item_attrs = item.get("@attributes", {})
@@ -997,7 +1014,7 @@ def extract_live_state(online_json, match, match_html=None):
             # „Pardubice jsou v plném počtu“ / „Litvínov je v plném počtu“
             # je explicitní konec oslabení: pro OLED zrušíme indikátor trestu daného týmu.
             active = [penalty for penalty in active if penalty["team"] != team]
-        if label == "goal":
+        if label == "goal" and item_attrs.get("id", "") not in disallowed_goals:
             details_block = item.get("details", {})
             detail = details_block.get("detail", {}) if isinstance(details_block, dict) else {}
             if isinstance(detail, list):
@@ -1058,31 +1075,23 @@ def extract_live_state(online_json, match, match_html=None):
     penalty_indicator = "TREST-" + "/".join(active_codes) if active_codes else ""
     penalty_text = ""
     if active:
-        first_penalty = active[0]
-        penalty_code = home_code if first_penalty["team"] == "home" else away_code
-        player_parts = odstran_diakritiku(str(first_penalty.get("player") or "hrac")).split()
-        player_name = player_parts[-1] if player_parts else "hrac"
         penalty_prefix = power_play if power_play != "Plný počet 5:5" else "TREST"
-        penalty_text = f"{penalty_prefix} {penalty_code}:{player_name}"
-        if len(active) > 1:
-            penalty_text += f" +{len(active) - 1}"
+        penalty_text = f"{penalty_prefix} " + " / ".join(
+            f"{home_code if p['team'] == 'home' else away_code}:"
+            f"{odstran_diakritiku(str(p.get('player') or 'hrac')).split()[-1]}"
+            for p in active
+        )
     penalty_state = ""
     penalty_player = ""
-    penalized_team = ""
     if lit_penalties > opponent_penalties:
         penalty_state = f"LITVÍNOV OSLABENÍ {max(3, 5-lit_penalties)}:5"
-        penalized_team = lit_side
     elif opponent_penalties > lit_penalties:
         penalty_state = f"LITVÍNOV PŘESILOVKA 5:{max(3, 5-opponent_penalties)}"
-        penalized_team = "away" if lit_side == "home" else "home"
-    if penalized_team:
-        penalty = next((item for item in active if item["team"] == penalized_team), None)
-        if penalty:
-            name = str(penalty.get("player") or "").strip()
-            duration = int(penalty.get("duration", penalty.get("length", 2)) or 2)
-            duration_label = str(penalty.get("duration_label") or duration)
-            if name:
-                penalty_player = f"{name} – {duration_label} min."
+    if active:
+        penalty_player = " / ".join(
+            f"{str(p.get('player') or '').strip()} – {p.get('duration_label') or p.get('duration', 2)} min."
+            for p in active if str(p.get("player") or "").strip()
+        )
     empty_net = empty_net_status(comments, match["home"], match["away"])
 
     audio_cue = ""
@@ -1116,8 +1125,8 @@ def extract_live_state(online_json, match, match_html=None):
         "intermission_until_epoch": intermission_until_epoch,
         "server_epoch": int(datetime.now(ZoneInfo("Europe/Prague")).timestamp()),
         "intermission_note": intermission_note,
-        "score_home": int(attrs.get("score1", match["score_home"])),
-        "score_away": int(attrs.get("score2", match["score_away"])),
+        "score_home": int(attrs.get("score1", match["score_home"])) if attrs.get("id", "") not in disallowed_goals else int(match["score_home"]),
+        "score_away": int(attrs.get("score2", match["score_away"])) if attrs.get("id", "") not in disallowed_goals else int(match["score_away"]),
         # Goal fields contain only the latest semantic goal; penalties and goalie pull remain separate states.
         "last_goal_scorer": odstran_diakritiku(display_goal["scorer"]) if display_goal["scorer"] else "",
         "last_goal_team": display_goal["team"],
@@ -1278,6 +1287,7 @@ def build_tft_hockey_payload(upstream):
         "period_text": str(upstream.get("period_text") or ""),
         "match_start_epoch": int(upstream.get("match_start_epoch", 0) or 0),
         "server_epoch": int(upstream.get("server_epoch", time.time()) or time.time()),
+        "finished_until_epoch": int(upstream.get("finished_until_epoch", 0) or 0),
         "table_position": int(upstream.get("table_position", 0) or 0),
         # TFT přebírá stejnou rozhodnutou live událost jako OLED; neparsuje
         # samostatně komentáře ani tresty.
@@ -1326,6 +1336,7 @@ def current_tft_hockey_payload():
             threading.Thread(target=_refresh_tft_hockey_payload, daemon=True).start()
         payload = dict(_last_tft_hockey_payload or build_tft_hockey_payload(_last_good_status or temporary_source_status()))
     payload["cached"] = True
+    payload["server_epoch"] = int(time.time())
     return payload
 SLAVIA_MATCHES_URL = "https://www.slavia.cz/cze/matches/1?season=2027&type=future"
 FOOTBALL_TEAM_CODES = {
