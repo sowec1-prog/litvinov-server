@@ -300,6 +300,11 @@ def request_text(url):
             return response.text
         except requests.RequestException as error:
             last_error = error
+            # A rate limit is a request to stop, not an invitation to retry.
+            if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code == 429:
+                app.logger.warning("upstream HTTP 429 host=%s retry_after=%s",
+                                   urlsplit(url).hostname, error.response.headers.get("Retry-After", ""))
+                raise
             if attempt < RETRY_COUNT - 1:
                 time.sleep(attempt + 1)
         finally:
@@ -1621,22 +1626,55 @@ def command_gol():
     return jsonify({"accepted": True, "command": "gol", "id": command_id}), 202
 
 
+# Cache and refresh are local to this process. Cold boots still depend on the host.
+_live_refresh_lock = threading.Lock()
+_live_refresh_inflight = False
+_last_live_refresh = 0.0
+LIVE_REFRESH_INTERVAL = 30.0
+LIVE_MATCH_REFRESH_INTERVAL = 5.0
+
+
+def _refresh_live_status():
+    global _last_good_status, _last_live_refresh, _live_refresh_inflight
+    try:
+        live = add_table_position(stahni_live_stav())
+        with _live_refresh_lock:
+            _last_good_status = live
+    except (requests.RequestException, ValueError) as error:
+        app.logger.warning("live refresh failed: %s", error)
+    except Exception:
+        app.logger.exception("unexpected live refresh failure")
+    finally:
+        with _live_refresh_lock:
+            _last_live_refresh = time.monotonic()
+            _live_refresh_inflight = False
+
+
+def _queue_live_refresh():
+    global _live_refresh_inflight
+    with _live_refresh_lock:
+        interval = (LIVE_MATCH_REFRESH_INTERVAL if _last_good_status is not None
+                    and _last_good_status.get("state") == "live" else LIVE_REFRESH_INTERVAL)
+        if _live_refresh_inflight or time.monotonic() - _last_live_refresh < interval:
+            return
+        _live_refresh_inflight = True
+    try:
+        threading.Thread(target=_refresh_live_status, name="live-refresh", daemon=True).start()
+    except Exception:
+        with _live_refresh_lock:
+            _live_refresh_inflight = False
+        raise
+
+
 @app.route("/api/live")
 def get_live_status():
-    global _last_good_status
-    try:
-        _last_good_status = add_table_position(stahni_live_stav())
-        return jsonify(manual_cue_payload(_last_good_status))
-    except (requests.RequestException, ValueError) as error:
-        app.logger.warning("live status failed after retries: %s", error)
-        if _last_good_status is not None:
-            cached = dict(_last_good_status)
-            cached["cached"] = True
-            return jsonify(manual_cue_payload(cached))
-        # Po studeném startu ještě nemusí existovat cache. Vrať platný, ale
-        # výslovně neaktuální OLED payload místo HTTP 503, aby panel nezůstal
-        # na obrazovce „Wi-Fi připojena“ a dál samostatně retryoval.
-        return jsonify(manual_cue_payload(temporary_source_status()))
+    _queue_live_refresh()
+    with _live_refresh_lock:
+        cached = dict(_last_good_status) if _last_good_status is not None else None
+    if cached is None:
+        cached = temporary_source_status()
+    cached["cached"] = True
+    return jsonify(manual_cue_payload(cached))
 
 
 def load_tft_firmware_manifest():

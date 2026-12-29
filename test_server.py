@@ -2,6 +2,8 @@ import unittest
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from unittest.mock import patch
+import threading
+import time
 import requests
 import server
 
@@ -754,6 +756,7 @@ class ServerCacheTests(unittest.TestCase):
                 return cls(2026, 12, 28, 20, 0, tzinfo=tz)
         with patch("server.request_text", side_effect=[requests.exceptions.HTTPError("403"), schedule]), \
              patch("server.datetime", FixedDatetime), patch("server.add_table_position", side_effect=lambda value: value):
+            server._refresh_live_status()
             response = server.app.test_client().get("/api/live")
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
@@ -779,6 +782,7 @@ class ServerCacheTests(unittest.TestCase):
                 return cls(2026, 12, 28, 20, 0, tzinfo=tz)
         with patch("server.request_text", side_effect=[ended_schedule, ended_online, club_schedule]), \
              patch("server.datetime", FixedDatetime), patch("server.add_table_position", side_effect=lambda value: value):
+            server._refresh_live_status()
             response = server.app.test_client().get("/api/live")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()["state"], "scheduled")
@@ -880,18 +884,18 @@ class ServerCacheTests(unittest.TestCase):
         self.assertEqual(older.get_json()["sha256"], "a" * 64)
         self.assertEqual(missing.status_code, 404)
 
-    def test_published_sparta_1_3_39_and_slavia_1_3_12_manifest(self):
+    def test_published_sparta_1_3_40_and_slavia_1_3_12_manifest(self):
         client = server.app.test_client()
         sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.38").get_json()
-        current_sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.39").get_json()
+        current_sparta = client.get("/api/v1/tft/firmware?channel=sparta&current=1.3.40").get_json()
         slavia = client.get("/api/v1/tft/firmware?channel=slavia&current=1.3.11").get_json()
         current_slavia = client.get("/api/v1/tft/firmware?channel=slavia&current=1.3.12").get_json()
         self.assertTrue(sparta["available"])
-        self.assertEqual(sparta["version"], "1.3.39")
-        self.assertEqual(sparta["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.39.bin")
-        self.assertEqual(sparta["sha256"], "432183dfe471ed178a22bf64b03dbd8d3c23016604d2ea560dbcde04611adac7")
+        self.assertEqual(sparta["version"], "1.3.40")
+        self.assertEqual(sparta["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.40.bin")
+        self.assertEqual(sparta["sha256"], "81cd420edebf272e5fa88ba107a8eb6761a315d4907ab06834839b03fbbe141a")
         self.assertFalse(current_sparta["available"])
-        self.assertEqual(current_sparta["version"], "1.3.39")
+        self.assertEqual(current_sparta["version"], "1.3.40")
         self.assertTrue(slavia["available"])
         self.assertEqual(slavia["version"], "1.3.12")
         self.assertEqual(slavia["url"], "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/slavia/1.3.12.bin")
@@ -977,6 +981,99 @@ class ServerCacheTests(unittest.TestCase):
     def test_football_endpoint_rejects_unknown_profile(self):
         response = server.app.test_client().get("/api/v1/sport/football?team=UNKNOWN")
         self.assertEqual(response.status_code, 400)
+
+
+class LiveEndpointLatencyTests(unittest.TestCase):
+    def setUp(self):
+        server._last_good_status = None
+        server._last_live_refresh = 0.0
+        server._live_refresh_inflight = False
+        server._manual_cue = None
+
+    def test_slow_upstream_does_not_block_response_or_duplicate_requests(self):
+        entered = threading.Event()
+        release = threading.Event()
+        calls = []
+        def slow_fetch(**kwargs):
+            calls.append(1)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return {"state": "live", "game_clock": "12:34", "score_home": 2}
+        try:
+            with patch("server.stahni_live_stav", side_effect=slow_fetch), \
+                 patch("server.add_table_position", side_effect=lambda value, **kw: value):
+                start = time.perf_counter()
+                first = server.app.test_client().get("/api/live")
+                self.assertLess(time.perf_counter() - start, 0.2)
+                self.assertTrue(entered.wait(2))
+                second = server.app.test_client().get("/api/live")
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(first.status_code, 200)
+                self.assertTrue(first.get_json()["source_unavailable"])
+                self.assertTrue(second.get_json()["cached"])
+                release.set()
+                for _ in range(100):
+                    if not server._live_refresh_inflight:
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(server.app.test_client().get("/api/live").get_json()["game_clock"], "12:34")
+        finally:
+            release.set()
+
+    def test_idle_for_hours_returns_cached_result_before_slow_refresh(self):
+        entered = threading.Event()
+        release = threading.Event()
+        server._last_good_status = {"state": "live", "game_clock": "11:11"}
+        server._last_live_refresh = time.monotonic() - 7200
+        def slow_fetch():
+            entered.set()
+            release.wait(5)
+            return {"state": "live", "game_clock": "12:34"}
+        try:
+            with patch("server.stahni_live_stav", side_effect=slow_fetch), \
+                 patch("server.add_table_position", side_effect=lambda value: value):
+                start = time.perf_counter()
+                response = server.app.test_client().get("/api/live")
+                self.assertLess(time.perf_counter() - start, 0.2)
+                self.assertEqual(response.get_json()["game_clock"], "11:11")
+                self.assertTrue(entered.wait(2))
+        finally:
+            release.set()
+            for _ in range(100):
+                if not server._live_refresh_inflight:
+                    break
+                time.sleep(0.01)
+
+    def test_live_match_refreshes_after_five_seconds_without_waiting(self):
+        server._last_good_status = {"state": "live", "game_clock": "11:11"}
+        server._last_live_refresh = time.monotonic() - 6
+        with patch("server.stahni_live_stav", return_value={"state": "live", "game_clock": "12:34"}) as fetch, \
+             patch("server.add_table_position", side_effect=lambda value: value):
+            server.app.test_client().get("/api/live")
+            for _ in range(100):
+                if not server._live_refresh_inflight:
+                    break
+                time.sleep(0.01)
+            fetch.assert_called_once()
+            self.assertEqual(server.app.test_client().get("/api/live").get_json()["game_clock"], "12:34")
+
+    def test_429_response_is_not_retried_by_request_text(self):
+        response = requests.Response()
+        response.status_code = 429
+        response.url = "https://example.test/limit"
+        response.raw = unittest.mock.Mock()
+        with patch("server.requests.get", return_value=response) as get:
+            with self.assertRaises(requests.HTTPError):
+                server.request_text("https://example.test/limit")
+        get.assert_called_once()
+
+    def test_429_background_failure_keeps_last_good_payload(self):
+        server._last_good_status = {"state": "live", "game_clock": "11:11"}
+        with patch("server.stahni_live_stav", side_effect=requests.HTTPError("429")):
+            server._refresh_live_status()
+        payload = server.app.test_client().get("/api/live").get_json()
+        self.assertEqual(payload["game_clock"], "11:11")
+        self.assertTrue(payload["cached"])
 
 
 if __name__ == "__main__":
