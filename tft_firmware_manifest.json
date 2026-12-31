@@ -1,9 +1,9 @@
 {
   "channels": {
     "sparta": {
-      "version": "1.3.41",
-      "url": "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.41.bin",
-      "sha256": "6b41e4da5682e2069279a70f6d1bb659f0c960c02cf15e0212725851fcc3a5a8"
+      "version": "1.3.42",
+      "url": "https://raw.githubusercontent.com/sowec1-prog/litvinov-tft/main/releases/sparta/1.3.42.bin",
+      "sha256": "f112be22a0ce313f1ceaabd18efa9384a3806153e1dd69252861d85b9b0c0c54"
     },
     "slavia": {
       "version": "1.3.12",
